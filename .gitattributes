@@ -1,0 +1,7 @@
+# GEOS-Dateien und Bilder nie als Text behandeln
+*.GEO binary
+*.000 binary
+*.pcx binary
+*.png binary
+# DOS-Text (Codepage 850, CRLF) unveraendert lassen
+LIESMICH.TXT -text

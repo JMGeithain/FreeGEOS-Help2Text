@@ -1,0 +1,1035 @@
+/***********************************************************************
+ *
+ *  PROJEKT:       Help2Text 1.2 fuer FreeGEOS
+ *  MODUL:         Transfer - Text fuer GeoWrite aufbereiten
+ *  DATEI:         h2schr.goh  (wird von help2t.goc eingebunden)
+ *
+ *  FUNKTIONEN:
+ *    Einstieg und Aufraeumen
+ *      TransferBuild           Hilfedatei in ein Transfer-Item umwandeln
+ *      TransferFree            Transferdatei schliessen und loeschen
+ *    Element-Arrays (Formate, Namen, Verweise, Bilder)
+ *      TransferCopyElements    aus der Hilfedatei kopieren
+ *      TransferFixNames        Namen bereinigen
+ *      TransferFixTypes        Kontexte und Verweise bereinigen
+ *      TransferFindSpare       Ersatz fuer geloeschte Elemente suchen
+ *      TransferMakeChainBlock  Block fuer das Item fertig machen
+ *    Themen
+ *      TransferParseTopic      Daten eines Themas pruefen und zerlegen
+ *      TransferFixBreaks       Umbruchzeichen entschaerfen
+ *      TransferAppendTopic     Thema an das Dokument anhaengen
+ *      TransferAppendText      ... davon der Text
+ *      TransferAppendRuns      ... davon die Laeufe
+ *      TransferAppendEndRuns   Laeufe abschliessen
+ *      TransferAddContext      fehlenden Namen eines Themas ergaenzen
+ *    Seite und Kopfblock
+ *      TransferEstimateLines   Laenge eines Themas schaetzen
+ *      TransferHasTallPicture  gibt es ein hohes Bild?
+ *      TransferMakePageSetup   Seitenmasse
+ *      TransferWriteHeader     Kopfblock des Items
+ *
+ *  BESCHREIBUNG:
+ *  Der Aufbau eines GeoWrite-Dokuments (Objekte, Abschnitte, Rahmen,
+ *  Umbruch) ist von aussen kaum zu erzeugen. Darum bekommt GeoWrite den Text
+ *  so, wie ihn sonst seine Importfilter liefern: als Transfer-Item, dasselbe
+ *  Format wie in der Zwischenablage. TransferBuild schreibt es in eine
+ *  temporaere Datei, das Modul Write (h2geow.goh) uebergibt es an GeoWrite,
+ *  und GeoWrite macht daraus ein gewoehnliches Dokument.
+ *
+ *  Das Transfer-Item beginnt mit dem Kopfblock TextTransferBlockHeader. Er
+ *  verweist auf
+ *    - den ganzen Text und die vier Arten von Laeufen als HugeArrays
+ *    - die Formate, Verweise, Bilder und Namen. Diese Element-Arrays werden
+ *      aus der Hilfedatei kopiert, darum passen die Token in den Laeufen
+ *      unveraendert.
+ *    - die Bilddaten, in der Reihenfolge der Bild-Elemente
+ *
+ *  Zu den Begriffen Element, Token, Lauf und Kontext siehe h2lesen.goh.
+ *
+ *  SIEHE AUCH:    CInclude/Objects/vTextC.goh (Transfer-Item),
+ *                 Library/Text (Einlesen des Items)
+ *
+ ***********************************************************************/
+
+#pragma code_seg("WriteCode")
+
+/***********************************************************************
+ *              Konstanten
+ ***********************************************************************/
+
+/* Seite in Punkt (1/72 Zoll). GeoWrite macht aus jeder Seite, die mit einem
+ * Kontext beginnt, ein Hilfethema; Folgeseiten fallen weg. Damit auch lange
+ * Themen auf eine Seite passen, gibt es die lange Seite. Mehr als 45 Zoll
+ * laesst GeoWrite nicht zu (MAX_PAGE_HEIGHT). */
+#define PAGE_WIDTH_A4           595
+#define PAGE_HEIGHT_A4          842
+#define PAGE_HEIGHT_LONG        (45 * 72)
+
+/* Diese beiden Angaben zaehlt PageSetupInfo in 1/8 Punkt */
+#define PAGE_MARGIN             (54 * 8)
+#define PAGE_COLUMN_SPACING     (18 * 8)
+
+/* Arten von Laeufen, zugleich Index in die Felder unten. Die Reihenfolge ist
+ * dieselbe wie in den Daten eines Themas. */
+#define RUN_CHAR                0       /* Zeichenformate */
+#define RUN_PARA                1       /* Absatzformate */
+#define RUN_TYPE                2       /* Kontexte und Verweise */
+#define RUN_GRAPHIC             3       /* Bilder */
+#define RUN_KINDS               4       /* Anzahl der Arten */
+
+#define PAGE_BREAK_CHAR         C_CTRL_L
+#define SECTION_BREAK_CHAR      C_CTRL_K
+
+/* An HugeArrays in groesseren Stuecken anhaengen, einzeln waere langsam */
+#define RUN_BUFFER_SIZE         32      /* Laeufe */
+#define TEXT_CHUNK_SIZE         2048    /* Zeichen */
+
+/* Position des Endlaufs, oberstes Byte (TEXT_ADDRESS_PAST_END) */
+#define END_RUN_MARK            0xff
+
+/* Je zwei Bit in VisTextSaveDBFlags beschreiben eine Art von Laeufen */
+#define SAVE_TYPE_MASK          3
+
+/* VTT_hyperlinkName, VTT_hyperlinkFile und VTT_context: drei Token, die in
+ * VisTextType direkt hintereinander stehen */
+#define NAME_TOKENS_PER_TYPE    3
+
+/***********************************************************************
+ *              Globale Variablen: Stand der laufenden Umwandlung
+ ***********************************************************************/
+
+static VMFileHandle  transferFile;      /* temporaere Datei, 0 = keine */
+static PathName      transferFileName;  /* ihr Name, liegt in SP_WASTE_BASKET */
+static VMBlockHandle textArray;         /* HugeArray mit dem Text */
+
+/* Je Art von Laeufen, Index RUN_... */
+static VMBlockHandle runArrays[RUN_KINDS];      /* HugeArrays der Laeufe */
+static VMBlockHandle elementBlocks[RUN_KINDS];  /* Element-Arrays, 0 = keins */
+static word          elementCounts[RUN_KINDS];  /* Elemente, auch freie */
+static word          spareTokens[RUN_KINDS];    /* Ersatz, wenn ein Lauf auf
+                                                 * ein freies Element zeigt */
+static word          lastTokens[RUN_KINDS];     /* Token des letzten Laufs */
+
+static dword         textLength;        /* Zeichen, die schon da sind; hier
+                                         * beginnt also das naechste Thema */
+
+/* Wo die Angaben zu jeder Art in VisTextSaveDBFlags stehen */
+static const word saveFlagOffsets[RUN_KINDS] = {
+    VTSDBF_CHAR_ATTR_OFFSET, VTSDBF_PARA_ATTR_OFFSET,
+    VTSDBF_TYPE_OFFSET, VTSDBF_GRAPHIC_OFFSET
+};
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferCopyElements
+ *
+ *  BESCHREIBUNG:  Kopiert ein Element-Array aus der Hilfedatei in die
+ *                 Transferdatei.
+ *
+ *  PARAMETER:     helpFile        - offene Hilfedatei
+ *                 sourceBlock     - Block mit dem Element-Array
+ *                 elementCountPtr - bekommt die Zahl der Elemente
+ *
+ *  RUECKGABE:     Block mit der Kopie in transferFile
+ *
+ ***********************************************************************/
+static VMBlockHandle
+TransferCopyElements(VMFileHandle helpFile, VMBlockHandle sourceBlock,
+                     word *elementCountPtr)
+{
+    VMBlockHandle elementBlock = VMCopyVMBlock(helpFile, sourceBlock,
+                                               transferFile);
+    MemHandle     elementHandle;
+
+    VMLock(transferFile, elementBlock, &elementHandle);
+    *elementCountPtr = ChunkArrayGetCount(
+        ConstructOptr(elementHandle, VM_ELEMENT_ARRAY_CHUNK));
+    VMUnlock(elementHandle);
+    return elementBlock;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferMakeChainBlock
+ *
+ *  BESCHREIBUNG:  Macht aus einem LMem-Block das Glied einer VM-Kette.
+ *
+ *  PARAMETER:     elementBlock - Block mit einem Element-Array
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      In einem Transfer-Item muss am Anfang jedes Blocks der
+ *                 naechste Block der Kette stehen (0 = keiner). In einem
+ *                 LMem-Block steht dort das eigene Handle. Danach darf der
+ *                 Block nicht mehr als LMem-Block benutzt werden, deshalb
+ *                 kommt dieser Schritt ganz zum Schluss.
+ *
+ ***********************************************************************/
+static void
+TransferMakeChainBlock(VMBlockHandle elementBlock)
+{
+    MemHandle elementHandle;
+    word     *nextBlock;
+
+    nextBlock = (word *) VMLock(transferFile, elementBlock, &elementHandle);
+    MemModifyFlags(elementHandle, 0, HF_LMEM);
+    *nextBlock = 0;
+    VMDirty(elementHandle);
+    VMUnlock(elementHandle);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferFixNames
+ *
+ *  BESCHREIBUNG:  Bringt die Namen auf den Stand, den sie vor dem Erzeugen
+ *                 der Hilfedatei hatten.
+ *
+ *  PARAMETER:     namesBlock - Kopie der Namen in transferFile
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      Beim Erzeugen einer Hilfedatei fuegt GeoWrite in jedes
+ *                 Element Reserve-Bytes vor dem Namen ein und traegt das
+ *                 DB-Item der Seite ein. Beides gehoert nicht in ein
+ *                 Dokument: Die Reserve wuerde sonst Teil des Namens.
+ *                 In Hilfedateien, denen das schon einmal passiert ist
+ *                 (deutsches GeoWrite), beginnen Namen mit Nullen. Auch
+ *                 die kommen weg.
+ *
+ ***********************************************************************/
+static void
+TransferFixNames(VMBlockHandle namesBlock)
+{
+    MemHandle                namesHandle;
+    optr                     nameArray;
+    VisTextNameArrayElement *nameElement;
+    word                     i;
+    word                     nameCount;
+    word                     elementSize;
+    word                     reserveSize;       /* Reserve vor jedem Namen */
+    word                     nameLength;        /* mit Reserve */
+    word                     cutLength;         /* so viel muss weg */
+    char                    *name;
+
+    VMLock(transferFile, namesBlock, &namesHandle);
+    nameArray = ConstructOptr(namesHandle, VM_ELEMENT_ARRAY_CHUNK);
+    nameCount = ChunkArrayGetCount(nameArray);
+    reserveSize = ((NameArrayHeader *) LMemDeref(nameArray))->NAH_dataSize -
+                  sizeof(VisTextNameData);
+    for (i = 0; i < nameCount; i++) {
+        nameElement = (VisTextNameArrayElement *)
+            ChunkArrayElementToPtr(nameArray, i, &elementSize);
+        if (IS_FREE_ELEMENT(nameElement)) continue;
+        nameElement->VTNAE_data.VTND_helpText = 0;
+
+        /* Der Name reicht ohne 0 bis zum Ende des Elements */
+        nameLength = elementSize - sizeof(VisTextNameArrayElement);
+        name = (char *) (nameElement + 1);
+        for (cutLength = reserveSize;
+             cutLength < nameLength && !name[cutLength];
+             cutLength++) ;
+        if (!cutLength || cutLength >= nameLength) continue;
+        memmove(name, name + cutLength, nameLength - cutLength);
+        ChunkArrayElementResize(nameArray, i, elementSize - cutLength);
+    }
+    ((NameArrayHeader *) LMemDeref(nameArray))->NAH_dataSize =
+        sizeof(VisTextNameData);
+    VMDirty(namesHandle);
+    VMUnlock(namesHandle);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferFixTypes
+ *
+ *  BESCHREIBUNG:  Bereinigt die Elemente, die Kontexte und Verweise
+ *                 beschreiben (VisTextType).
+ *
+ *  PARAMETER:     typesBlock - Kopie dieser Elemente in transferFile
+ *                 namesBlock - Kopie der Namen in transferFile
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      Viele Hilfedateien haben zwei Fehler, ueber die GeoWrite
+ *                 beim Einlesen stolpern wuerde:
+ *
+ *                 1. Elemente verweisen auf Namen, die laengst geloescht
+ *                    sind. Die Textbibliothek prueft das nicht und stuerzt
+ *                    ab. Solche Verweise werden entfernt.
+ *
+ *                 2. Der Text benutzt Elemente, die als frei gelten. Das
+ *                    Hilfefenster beachtet das nicht, die Verweise darin
+ *                    funktionieren also. Darum gelten freie Elemente hier
+ *                    wieder als belegt. Nur ihr Kontext ist nicht
+ *                    verlaesslich; den richtigen traegt spaeter
+ *                    TransferAddContext ein.
+ *
+ ***********************************************************************/
+static void
+TransferFixTypes(VMBlockHandle typesBlock, VMBlockHandle namesBlock)
+{
+    MemHandle    typesHandle;
+    MemHandle    namesHandle;
+    optr         typeArray;
+    optr         nameArray;
+    VisTextType *typeElement;
+    word        *nameToken;
+    word         i, k;
+    word         typeCount;
+    word         nameCount;
+    word         elementSize;
+
+    VMLock(transferFile, typesBlock, &typesHandle);
+    VMLock(transferFile, namesBlock, &namesHandle);
+    typeArray = ConstructOptr(typesHandle, VM_ELEMENT_ARRAY_CHUNK);
+    nameArray = ConstructOptr(namesHandle, VM_ELEMENT_ARRAY_CHUNK);
+    typeCount = ChunkArrayGetCount(typeArray);
+    nameCount = ChunkArrayGetCount(nameArray);
+    for (i = 0; i < typeCount; i++) {
+        typeElement = (VisTextType *)
+            ChunkArrayElementToPtr(typeArray, i, &elementSize);
+
+        /* Freies Element: wieder einen Benutzer eintragen */
+        if (IS_FREE_ELEMENT(typeElement)) {
+            typeElement->VTT_meta.REH_refCount.WAAH_high = 0;
+            typeElement->VTT_meta.REH_refCount.WAAH_low  = 1;
+            typeElement->VTT_context = CA_NULL_ELEMENT;
+        }
+
+        /* Zeigt eins der drei Token auf einen Namen, den es nicht gibt? */
+        for (k = 0, nameToken = &typeElement->VTT_hyperlinkName;
+             k < NAME_TOKENS_PER_TYPE;
+             k++, nameToken++)
+            if (*nameToken != CA_NULL_ELEMENT &&
+                (*nameToken >= nameCount ||
+                 IS_FREE_ELEMENT(ChunkArrayElementToPtr(nameArray, *nameToken,
+                                                        &elementSize))))
+                *nameToken = CA_NULL_ELEMENT;
+
+        /* Eine Datei ohne Thema ist noch kein Verweis */
+        if (typeElement->VTT_hyperlinkName == CA_NULL_ELEMENT)
+            typeElement->VTT_hyperlinkFile = CA_NULL_ELEMENT;
+    }
+
+    /* Es gibt keine freien Elemente mehr, also auch keine Liste davon */
+    ((ElementArrayHeader *) LMemDeref(typeArray))->EAH_freePtr =
+        EA_FREE_LIST_TERMINATOR;
+    VMDirty(typesHandle);
+    VMUnlock(namesHandle);
+    VMUnlock(typesHandle);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferFindSpare
+ *
+ *  BESCHREIBUNG:  Sucht ein Element als Ersatz fuer Laeufe, die auf ein
+ *                 geloeschtes Element zeigen.
+ *
+ *  PARAMETER:     runKind - RUN_CHAR, RUN_PARA, RUN_TYPE oder RUN_GRAPHIC
+ *
+ *  RUECKGABE:     Token des ersten belegten Elements, bei RUN_TYPE
+ *                 moeglichst eins ohne Verweis und Kontext.
+ *                 CA_NULL_ELEMENT = kein Element vorhanden
+ *
+ ***********************************************************************/
+static word
+TransferFindSpare(word runKind)
+{
+    MemHandle    elementHandle;
+    optr         elementArray;
+    VisTextType *typeElement;           /* nur bei RUN_TYPE von diesem Typ */
+    word         i;
+    word         elementSize;
+    word         foundToken = CA_NULL_ELEMENT;
+
+    if (!elementBlocks[runKind]) return foundToken;
+    VMLock(transferFile, elementBlocks[runKind], &elementHandle);
+    elementArray = ConstructOptr(elementHandle, VM_ELEMENT_ARRAY_CHUNK);
+    for (i = 0; i < elementCounts[runKind]; i++) {
+        typeElement = (VisTextType *)
+            ChunkArrayElementToPtr(elementArray, i, &elementSize);
+        if (IS_FREE_ELEMENT(typeElement)) continue;
+        if (foundToken == CA_NULL_ELEMENT) foundToken = i;
+        if (runKind != RUN_TYPE) break;
+        if (typeElement->VTT_hyperlinkName == CA_NULL_ELEMENT &&
+            typeElement->VTT_context == CA_NULL_ELEMENT) {
+            foundToken = i;
+            break;
+        }
+    }
+    VMUnlock(elementHandle);
+    return foundToken;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferWriteHeader
+ *
+ *  BESCHREIBUNG:  Legt den Kopfblock des Transfer-Items an und kopiert die
+ *                 Bilddaten in die Transferdatei.
+ *
+ *  PARAMETER:     helpFile   - offene Hilfedatei (Quelle der Bilddaten)
+ *                 namesBlock - Namen in transferFile
+ *                 pageBlock  - Seitenmasse von TransferMakePageSetup
+ *
+ *  RUECKGABE:     der Kopfblock
+ *
+ *  HINWEISE:      Der Kopfblock ist ein VM-Baum: Ab TTBH_text folgen lauter
+ *                 Verweise auf andere Bloecke, VMCT_count nennt ihre Zahl.
+ *                 Hinter dem Kopf steht fuer jedes belegte Bild-Element ein
+ *                 weiterer Eintrag, auch wenn es keine Bilddaten hat
+ *                 (dann 0). So liest es TT_RelocateGraphics in der
+ *                 Textbibliothek.
+ *
+ ***********************************************************************/
+static VMBlockHandle
+TransferWriteHeader(VMFileHandle helpFile, VMBlockHandle namesBlock,
+                    VMBlockHandle pageBlock)
+{
+    VMBlockHandle            headerBlock;
+    MemHandle                headerHandle;
+    MemHandle                graphicsHandle = 0;
+    TextTransferBlockHeader *header;
+    VMChain                 *pictureChain;      /* naechster freier Eintrag */
+    VisTextGraphic          *graphic;
+    optr                     graphicArray;
+    word                     i;
+    word                     elementSize;
+    word                     headerSize;
+
+    /* Platz fuer den Kopf und alle Bilder, die es geben kann */
+    headerSize = sizeof(TextTransferBlockHeader) +
+                 elementCounts[RUN_GRAPHIC] * sizeof(VMChain);
+    headerBlock = VMAlloc(transferFile, headerSize, 0);
+    header = (TextTransferBlockHeader *)
+        VMLock(transferFile, headerBlock, &headerHandle);
+    memset(header, 0, headerSize);
+    header->TTBH_meta.VMCT_meta.VMC_next = VM_CHAIN_TREE;
+    header->TTBH_meta.VMCT_offset = offsetof(TextTransferBlockHeader, TTBH_text);
+
+    header->TTBH_text =
+        VMCHAIN_MAKE_FROM_VM_BLOCK(textArray);
+    header->TTBH_charAttrRuns =
+        VMCHAIN_MAKE_FROM_VM_BLOCK(runArrays[RUN_CHAR]);
+    header->TTBH_paraAttrRuns =
+        VMCHAIN_MAKE_FROM_VM_BLOCK(runArrays[RUN_PARA]);
+    header->TTBH_typeRuns =
+        VMCHAIN_MAKE_FROM_VM_BLOCK(runArrays[RUN_TYPE]);
+    header->TTBH_charAttrElements =
+        VMCHAIN_MAKE_FROM_VM_BLOCK(elementBlocks[RUN_CHAR]);
+    header->TTBH_paraAttrElements =
+        VMCHAIN_MAKE_FROM_VM_BLOCK(elementBlocks[RUN_PARA]);
+    header->TTBH_typeElements =
+        VMCHAIN_MAKE_FROM_VM_BLOCK(elementBlocks[RUN_TYPE]);
+    header->TTBH_names     = VMCHAIN_MAKE_FROM_VM_BLOCK(namesBlock);
+    header->TTBH_pageSetup = VMCHAIN_MAKE_FROM_VM_BLOCK(pageBlock);
+
+    /* Bilder: Daten kopieren und im Element den neuen Ort eintragen */
+    pictureChain = (VMChain *) (header + 1);
+    if (elementCounts[RUN_GRAPHIC]) {
+        header->TTBH_graphicRuns =
+            VMCHAIN_MAKE_FROM_VM_BLOCK(runArrays[RUN_GRAPHIC]);
+        header->TTBH_graphicElements =
+            VMCHAIN_MAKE_FROM_VM_BLOCK(elementBlocks[RUN_GRAPHIC]);
+        VMLock(transferFile, elementBlocks[RUN_GRAPHIC], &graphicsHandle);
+        graphicArray = ConstructOptr(graphicsHandle, VM_ELEMENT_ARRAY_CHUNK);
+        for (i = 0; i < elementCounts[RUN_GRAPHIC]; i++) {
+            graphic = (VisTextGraphic *)
+                ChunkArrayElementToPtr(graphicArray, i, &elementSize);
+            if (IS_FREE_ELEMENT(graphic)) continue;
+            if (graphic->VTG_vmChain)
+                graphic->VTG_vmChain = VMCopyVMChain(helpFile,
+                                                     graphic->VTG_vmChain,
+                                                     transferFile);
+            *pictureChain++ = graphic->VTG_vmChain;
+        }
+        VMDirty(graphicsHandle);
+        VMUnlock(graphicsHandle);
+    }
+    header->TTBH_meta.VMCT_count = (word) (pictureChain - &header->TTBH_text);
+    VMDirty(headerHandle);
+    VMUnlock(headerHandle);
+    return headerBlock;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferMakePageSetup
+ *
+ *  BESCHREIBUNG:  Legt den Block mit den Seitenmassen fuer das neue
+ *                 Dokument an.
+ *
+ *  PARAMETER:     longPage - TRUE = lange Seite, FALSE = A4
+ *
+ *  RUECKGABE:     Block in transferFile
+ *
+ ***********************************************************************/
+static VMBlockHandle
+TransferMakePageSetup(Boolean longPage)
+{
+    VMBlockHandle  pageBlock = VMAlloc(transferFile, sizeof(PageSetupInfo), 0);
+    MemHandle      pageHandle;
+    PageSetupInfo *pageInfo;
+
+    pageInfo = (PageSetupInfo *) VMLock(transferFile, pageBlock, &pageHandle);
+    memset(pageInfo, 0, sizeof(PageSetupInfo));
+    pageInfo->PSI_page.XYS_width  = PAGE_WIDTH_A4;
+    pageInfo->PSI_page.XYS_height = longPage ? PAGE_HEIGHT_LONG
+                                             : PAGE_HEIGHT_A4;
+    pageInfo->PSI_layout.PL_paper = PT_PAPER;
+    pageInfo->PSI_numColumns      = 1;
+    pageInfo->PSI_columnSpacing   = PAGE_COLUMN_SPACING;
+    pageInfo->PSI_leftMargin = pageInfo->PSI_rightMargin  = PAGE_MARGIN;
+    pageInfo->PSI_topMargin  = pageInfo->PSI_bottomMargin = PAGE_MARGIN;
+    VMDirty(pageHandle);
+    VMUnlock(pageHandle);
+    return pageBlock;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferAddContext
+ *
+ *  BESCHREIBUNG:  Sorgt dafuer, dass der Anfang eines Themas seinen Namen
+ *                 (Kontext) traegt.
+ *
+ *  PARAMETER:     typeArray - Element-Array der Kontexte und Verweise,
+ *                             muss gelockt sein
+ *                 typeToken - Element, das am Anfang des Themas gilt
+ *                 nameToken - Name des Themas, CA_NULL_ELEMENT = unbekannt
+ *
+ *  RUECKGABE:     typeToken, wenn dieses Element schon einen Kontext hat;
+ *                 sonst das Token eines Elements mit demselben Verweis und
+ *                 nameToken als Kontext
+ *
+ *  HINWEISE:      GeoWrite macht aus einer Seite nur dann ein Hilfethema,
+ *                 wenn sie mit einem Kontext anfaengt. Fehlt er in der
+ *                 Hilfedatei, ginge das Thema beim naechsten Erzeugen
+ *                 verloren.
+ *                 Das Element-Array kann hier wachsen und dabei im Speicher
+ *                 wandern. Zeiger auf Elemente gelten danach nicht mehr.
+ *
+ ***********************************************************************/
+static word
+TransferAddContext(optr typeArray, word typeToken, word nameToken)
+{
+    VisTextType *typeElement;
+    VisTextType  newElement;
+    word         elementSize;
+
+    typeElement = (VisTextType *)
+        ChunkArrayElementToPtr(typeArray, typeToken, &elementSize);
+    if (typeElement->VTT_context != CA_NULL_ELEMENT ||
+        nameToken == CA_NULL_ELEMENT) return typeToken;
+
+    memcpy(&newElement, typeElement, sizeof(VisTextType));
+    newElement.VTT_context = nameToken;
+    /* Gibt es ein solches Element schon, liefert der Kernel dessen Token */
+    typeToken = ElementArrayAddElement(typeArray, &newElement, 0, NULL);
+    elementCounts[RUN_TYPE] = ChunkArrayGetCount(typeArray);
+    return typeToken;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferAppendRuns
+ *
+ *  BESCHREIBUNG:  Haengt die Laeufe eines Themas an das Dokument an.
+ *
+ *  PARAMETER:     runKind   - RUN_CHAR, RUN_PARA, RUN_TYPE, RUN_GRAPHIC
+ *                 runData   - Feld der Laeufe (ChunkArray) aus dem Thema
+ *                 nameToken - Name des Themas, nur bei RUN_TYPE wichtig
+ *  RUECKGABE:     nichts
+ *
+ *  ABLAUF:        Fuer jeden Lauf: Token pruefen und, wenn noetig, ersetzen,
+ *                 Position umrechnen, in den Puffer schreiben. Ein voller
+ *                 Puffer kommt in einem Stueck in das HugeArray.
+ *
+ *  HINWEISE:      TransferParseTopic muss die Daten vorher geprueft haben.
+ *                 Im Thema zaehlen die Positionen ab 0, im Dokument ab dem
+ *                 Anfang des Themas (textLength). Den Endlauf jedes Themas
+ *                 lassen wir weg; es gibt nur einen ganz am Schluss, siehe
+ *                 TransferAppendEndRuns.
+ *
+ ***********************************************************************/
+static void
+TransferAppendRuns(word runKind, byte *runData, word nameToken)
+{
+    ChunkArrayHeader    *runHeader = (ChunkArrayHeader *) runData;
+    TextRunArrayElement *run;
+    TextRunArrayElement  buffer[RUN_BUFFER_SIZE];
+    MemHandle            elementHandle;
+    optr                 elementArray;
+    dword                position;
+    word                 runsLeft;
+    word                 token;
+    word                 elementSize;
+    word                 buffered = 0;          /* Laeufe im Puffer */
+
+    run = (TextRunArrayElement *) (runData + runHeader->CAH_offset);
+    if (!elementBlocks[runKind]) return;
+    VMLock(transferFile, elementBlocks[runKind], &elementHandle);
+    elementArray = ConstructOptr(elementHandle, VM_ELEMENT_ARRAY_CHUNK);
+    for (runsLeft = runHeader->CAH_count; runsLeft; runsLeft--, run++) {
+        if ((byte) run->TRAE_position.WAAH_high == END_RUN_MARK) break;
+
+        /* Zwei Wechsel an derselben Stelle: nur der letzte gilt */
+        if (runKind != RUN_GRAPHIC && runsLeft > 1 &&
+            run[1].TRAE_position.WAAH_low == run->TRAE_position.WAAH_low &&
+            run[1].TRAE_position.WAAH_high == run->TRAE_position.WAAH_high)
+            continue;
+
+        /* Das Element muss es geben */
+        token = run->TRAE_token;
+        if (token >= elementCounts[runKind] ||
+            IS_FREE_ELEMENT(ChunkArrayElementToPtr(elementArray, token,
+                                                   &elementSize)))
+            token = spareTokens[runKind];
+
+        /* Der erste Lauf eines Themas braucht den Kontext */
+        if (runKind == RUN_TYPE && !run->TRAE_position.WAAH_low &&
+            !run->TRAE_position.WAAH_high)
+            token = TransferAddContext(elementArray, token, nameToken);
+
+        /* Gleiches Format wie zuvor: kein neuer Lauf noetig. Bei Bildern
+         * steht dagegen jeder Lauf fuer ein eigenes Bild. */
+        if (runKind != RUN_GRAPHIC && token == lastTokens[runKind]) continue;
+        lastTokens[runKind] = token;
+
+        /* Positionen haben 24 Bit: 16 in WAAH_low, 8 in WAAH_high */
+        position = textLength + run->TRAE_position.WAAH_low +
+                   ((dword) (byte) run->TRAE_position.WAAH_high << 16);
+        buffer[buffered].TRAE_position.WAAH_low  = (word) position;
+        buffer[buffered].TRAE_position.WAAH_high = (byte) (position >> 16);
+        buffer[buffered].TRAE_token = token;
+        if (++buffered == RUN_BUFFER_SIZE) {
+            HugeArrayAppend(transferFile, runArrays[runKind], buffered, buffer);
+            buffered = 0;
+        }
+    }
+    if (runKind == RUN_TYPE) VMDirty(elementHandle);    /* AddContext */
+    VMUnlock(elementHandle);
+    if (buffered)
+        HugeArrayAppend(transferFile, runArrays[runKind], buffered, buffer);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferAppendText
+ *
+ *  BESCHREIBUNG:  Haengt Zeichen an den Text des Dokuments an.
+ *
+ *  PARAMETER:     text   - die Zeichen
+ *                 length - ihre Anzahl
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      textLength veraendert der Aufrufer, siehe
+ *                 TransferAppendTopic.
+ *
+ ***********************************************************************/
+static void
+TransferAppendText(char *text, word length)
+{
+    word chunkSize;
+
+    for (; length; length -= chunkSize, text += chunkSize) {
+        chunkSize = length > TEXT_CHUNK_SIZE ? TEXT_CHUNK_SIZE : length;
+        HugeArrayAppend(transferFile, textArray, chunkSize, text);
+    }
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferFixBreaks
+ *
+ *  BESCHREIBUNG:  Macht Umbruchzeichen innerhalb eines Themas unschaedlich.
+ *
+ *  PARAMETER:     text   - Text des Themas, wird veraendert
+ *                 length - Zahl der Zeichen ohne die 0 am Ende
+ *
+ *  RUECKGABE:     neue Laenge des Textes
+ *
+ *  HINWEISE:      Manche Hilfen enthalten Abschnittsumbrueche. Daran bleibt
+ *                 GeoWrite beim Import haengen. Ein Seitenumbruch wuerde ein
+ *                 neues Thema anfangen. Am Ende des Themas fallen solche
+ *                 Zeichen weg, im Text wird ein Absatzende daraus.
+ *
+ ***********************************************************************/
+static word
+TransferFixBreaks(char *text, word length)
+{
+    word i;
+
+    while (length && (text[length - 1] == SECTION_BREAK_CHAR ||
+                      text[length - 1] == PAGE_BREAK_CHAR)) length--;
+    for (i = 0; i < length; i++)
+        if (text[i] == SECTION_BREAK_CHAR || text[i] == PAGE_BREAK_CHAR)
+            text[i] = C_CR;
+    return length;
+}
+
+/* Wo in den Daten eines Themas was liegt. Die Zeiger zeigen in den gelockten
+ * Speicherblock des Themas. */
+typedef struct {
+    char   *TP_text;                    /* der Text, NULL = keiner */
+    word    TP_textLength;              /* Zeichen ohne die 0 am Ende */
+    byte   *TP_runs[RUN_KINDS];         /* Laeufe je Art, NULL = keine */
+} TopicParts;
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferParseTopic
+ *
+ *  BESCHREIBUNG:  Prueft die Daten eines Themas und zerlegt sie in Text und
+ *                 Laeufe.
+ *
+ *  PARAMETER:     topicData - Daten aus ReadLoadTopic (gelockt)
+ *                 bytesLeft - ihre Laenge
+ *                 parts     - bekommt Zeiger auf die einzelnen Teile
+ *
+ *  RUECKGABE:     TRUE  = in Ordnung
+ *                 FALSE = Aufbau passt nicht, das Thema wird ausgelassen
+ *
+ *  HINWEISE:      Der Aufbau steht oben in h2lesen.goh. Jede Laenge wird mit
+ *                 dem Rest der Daten verglichen, damit eine beschaedigte
+ *                 Datei nicht zum Absturz fuehrt.
+ *
+ ***********************************************************************/
+static Boolean
+TransferParseTopic(byte *topicData, word bytesLeft, TopicParts *parts)
+{
+    ChunkArrayHeader *runHeader;
+    word              saveFlags;
+    word              runKind;
+    word              partSize;
+    word              saveType;
+
+    memset(parts, 0, sizeof(TopicParts));
+    saveFlags = *(word *) topicData;
+    topicData += sizeof(word); bytesLeft -= sizeof(word);
+
+    /* Der Text: Laenge, dann die Zeichen und eine 0 */
+    if (saveFlags & VTSDBF_TEXT) {
+        if (bytesLeft < sizeof(word) + 1) return FALSE;
+        partSize = *(word *) topicData;
+        topicData += sizeof(word); bytesLeft -= sizeof(word);
+        if (!partSize || partSize > bytesLeft || topicData[partSize - 1])
+            return FALSE;
+        parts->TP_text = (char *) topicData;
+        parts->TP_textLength = TransferFixBreaks(parts->TP_text,
+                                                 strlen(parts->TP_text));
+        topicData += partSize; bytesLeft -= partSize;
+    }
+
+    /* Die Laeufe: Laenge, dann ein ChunkArray. Nur Bilder duerfen fehlen. */
+    for (runKind = 0; runKind < RUN_KINDS; runKind++) {
+        saveType = (saveFlags >> saveFlagOffsets[runKind]) & SAVE_TYPE_MASK;
+        if (saveType == VTST_NONE && runKind == RUN_GRAPHIC) continue;
+        if (saveType != VTST_RUNS_ONLY || bytesLeft < sizeof(word)) return FALSE;
+        partSize = *(word *) topicData;
+        topicData += sizeof(word); bytesLeft -= sizeof(word);
+        runHeader = (ChunkArrayHeader *) topicData;
+        if (partSize > bytesLeft || partSize < sizeof(ChunkArrayHeader) ||
+            runHeader->CAH_offset > partSize ||
+            runHeader->CAH_count > (partSize - runHeader->CAH_offset) /
+                                   sizeof(TextRunArrayElement))
+            return FALSE;
+        parts->TP_runs[runKind] = topicData;
+        topicData += partSize; bytesLeft -= partSize;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferAppendTopic
+ *
+ *  BESCHREIBUNG:  Haengt ein geprueftes Thema auf einer neuen Seite an das
+ *                 Dokument an.
+ *
+ *  PARAMETER:     parts     - Teile des Themas von TransferParseTopic
+ *                 isFirst   - TRUE = erstes Thema, kein Seitenumbruch davor
+ *                 nameToken - Name des Themas, CA_NULL_ELEMENT = unbekannt
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      Erst die Laeufe, dann der Text: TransferAppendRuns braucht
+ *                 textLength noch als Anfang des Themas.
+ *
+ ***********************************************************************/
+static void
+TransferAppendTopic(TopicParts *parts, Boolean isFirst, word nameToken)
+{
+    char pageBreak = PAGE_BREAK_CHAR;
+    word runKind;
+
+    if (!isFirst) {
+        TransferAppendText(&pageBreak, 1);
+        textLength++;
+    }
+    for (runKind = 0; runKind < RUN_KINDS; runKind++)
+        if (parts->TP_runs[runKind])
+            TransferAppendRuns(runKind, parts->TP_runs[runKind], nameToken);
+    TransferAppendText(parts->TP_text, parts->TP_textLength);
+    textLength += parts->TP_textLength;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferEstimateLines
+ *
+ *  BESCHREIBUNG:  Schaetzt, wie viele Zeilen ein Thema braucht.
+ *
+ *  PARAMETER:     parts - Teile des Themas von TransferParseTopic
+ *
+ *  RUECKGABE:     geschaetzte Zahl der Zeilen
+ *
+ *  HINWEISE:      Jeder Absatz zaehlt eine Zeile, dazu je CHARS_PER_LINE
+ *                 Zeichen eine weitere. Das ist grob, aber eher zu viel als
+ *                 zu wenig, und reicht fuer die Wahl der Seitenlaenge.
+ *
+ ***********************************************************************/
+static word
+TransferEstimateLines(TopicParts *parts)
+{
+    word i;
+    word lineCount;
+
+    lineCount = parts->TP_textLength / CHARS_PER_LINE;
+    for (i = 0; i < parts->TP_textLength; i++)
+        if (parts->TP_text[i] == C_CR) lineCount++;
+    return lineCount;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferHasTallPicture
+ *
+ *  BESCHREIBUNG:  Prueft, ob die Hilfe ein Bild enthaelt, das hoeher als
+ *                 TALL_PICTURE_HEIGHT ist.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     TRUE = mindestens eins
+ *
+ ***********************************************************************/
+static Boolean
+TransferHasTallPicture(void)
+{
+    MemHandle       graphicsHandle;
+    optr            graphicArray;
+    VisTextGraphic *graphic;
+    word            i;
+    word            elementSize;
+    Boolean         hasTallPicture = FALSE;
+
+    if (!elementCounts[RUN_GRAPHIC]) return FALSE;
+    VMLock(transferFile, elementBlocks[RUN_GRAPHIC], &graphicsHandle);
+    graphicArray = ConstructOptr(graphicsHandle, VM_ELEMENT_ARRAY_CHUNK);
+    for (i = 0; i < elementCounts[RUN_GRAPHIC]; i++) {
+        graphic = (VisTextGraphic *)
+            ChunkArrayElementToPtr(graphicArray, i, &elementSize);
+        if (!IS_FREE_ELEMENT(graphic) &&
+            graphic->VTG_size.XYS_height > TALL_PICTURE_HEIGHT)
+            hasTallPicture = TRUE;
+    }
+    VMUnlock(graphicsHandle);
+    return hasTallPicture;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferAppendEndRuns
+ *
+ *  BESCHREIBUNG:  Schliesst alle vier Laufarten mit dem Endlauf ab. An ihm
+ *                 erkennt die Textbibliothek das Ende.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+static void
+TransferAppendEndRuns(void)
+{
+    TextRunArrayElement endRun;
+    word                runKind;
+
+    /* Alle Bit gesetzt ergibt TEXT_ADDRESS_PAST_END */
+    endRun.TRAE_position.WAAH_low  = -1;
+    endRun.TRAE_position.WAAH_high = -1;
+    endRun.TRAE_token = CA_NULL_ELEMENT;
+    for (runKind = 0; runKind < RUN_KINDS; runKind++)
+        HugeArrayAppend(transferFile, runArrays[runKind], 1, &endRun);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferFree
+ *
+ *  BESCHREIBUNG:  Schliesst die Transferdatei und loescht sie.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      Darf jederzeit aufgerufen werden, auch ohne Datei.
+ *
+ ***********************************************************************/
+static void
+TransferFree(void)
+{
+    if (!transferFile) return;
+    VMClose(transferFile, FILE_NO_ERRORS);
+    transferFile = 0;
+    FilePushDir();
+    FileSetStandardPath(SP_WASTE_BASKET);
+    FileDelete(transferFileName);
+    FilePopDir();
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      TransferBuild
+ *
+ *  BESCHREIBUNG:  Bereitet die gewaehlte Hilfedatei (sourceName) als
+ *                 Transfer-Item fuer GeoWrite auf.
+ *
+ *  PARAMETER:     pageMode       - PAGE_MODE_AUTO, PAGE_MODE_A4 oder
+ *                                  PAGE_MODE_LONG
+ *                 info           - bekommt die Zahl der Themen und Bilder
+ *                                  und der unlesbaren Themen
+ *                 headerBlockPtr - bekommt den Kopfblock des Items
+ *
+ *  RUECKGABE:     HE_OK oder Fehlernummer
+ *
+ *  ABLAUF:        1. Hilfedatei oeffnen, Themen sammeln.
+ *                 2. Temporaere Transferdatei anlegen.
+ *                 3. Element-Arrays kopieren und bereinigen.
+ *                 4. Thema fuer Thema Text und Laeufe anhaengen.
+ *                 5. Kopfblock schreiben.
+ *
+ *  HINWEISE:      Bei HE_OK bleibt transferFile offen, damit GeoWrite daraus
+ *                 lesen kann. Danach TransferFree aufrufen. Bei einem Fehler
+ *                 ist die Datei schon geloescht.
+ *
+ ***********************************************************************/
+static HelpError
+TransferBuild(word pageMode, HelpInfo *info, VMBlockHandle *headerBlockPtr)
+{
+    VMFileHandle    helpFile;
+    HelpFileMap     map;
+    VMBlockHandle   namesBlock;
+    VMBlockHandle   sourceBlock;
+    TopicParts      parts;
+    MemHandle       topicsHandle;       /* Liste aller Themen */
+    MemHandle       topicHandle;        /* Daten eines Themas */
+    DBGroupAndItem *topics;
+    DBGroupAndItem  topicId;
+    HelpError       error;
+    word            i;
+    word            topicCount;
+    word            topicSize;
+    word            nameCount;          /* wird nicht gebraucht */
+    word            goodTopics = 0;     /* Themen, die lesbar waren */
+    char            endOfText = 0;
+
+    /* ---------- 1. Hilfedatei oeffnen, Themen sammeln ---------- */
+
+    info->HI_topics = info->HI_graphics = info->HI_unreadable = 0;
+    if ((error = ReadOpenHelpFile(sourceName, &helpFile, &map)) != HE_OK)
+        return error;
+    if (!(topicsHandle = ReadCollectTopics(helpFile, map.HFM_names,
+                                           &topicCount))) {
+        VMClose(helpFile, FILE_NO_ERRORS);
+        return HE_EMPTY;
+    }
+    info->HI_topics = topicCount;
+    info->HI_graphics = ReadCountUsedElements(helpFile, map.HFM_graphics);
+
+    /* ---------- 2. Transferdatei anlegen ---------- */
+
+    /* VMOpen erfindet den Namen und schreibt ihn in transferFileName */
+    transferFileName[0] = 0;
+    FilePushDir();
+    FileSetStandardPath(SP_WASTE_BASKET);
+    transferFile = VMOpen(transferFileName, VMAF_FORCE_READ_WRITE,
+                          VMO_TEMP_FILE, 0);
+    FilePopDir();
+    if (!transferFile) {
+        MemFree(topicsHandle);
+        VMClose(helpFile, FILE_NO_ERRORS);
+        return HE_TEMP;
+    }
+
+    /* ---------- 3. Element-Arrays kopieren und bereinigen ---------- */
+
+    for (i = 0; i < RUN_KINDS; i++) {
+        sourceBlock = i == RUN_CHAR ? map.HFM_charAttrs :
+                      i == RUN_PARA ? map.HFM_paraAttrs :
+                      i == RUN_TYPE ? map.HFM_types : map.HFM_graphics;
+        elementBlocks[i] = 0;
+        elementCounts[i] = 0;
+        if (sourceBlock)
+            elementBlocks[i] = TransferCopyElements(helpFile, sourceBlock,
+                                                    &elementCounts[i]);
+        lastTokens[i] = CA_NULL_ELEMENT;
+        runArrays[i] = HugeArrayCreate(transferFile,
+                                       sizeof(TextRunArrayElement),
+                                       sizeof(TextLargeRunArrayHeader));
+    }
+    namesBlock = TransferCopyElements(helpFile, map.HFM_names, &nameCount);
+    TransferFixNames(namesBlock);
+    TransferFixTypes(elementBlocks[RUN_TYPE], namesBlock);
+    for (i = 0; i < RUN_KINDS; i++) spareTokens[i] = TransferFindSpare(i);
+    if (pageMode == PAGE_MODE_AUTO && TransferHasTallPicture())
+        pageMode = PAGE_MODE_LONG;
+    textArray = HugeArrayCreate(transferFile, sizeof(char), 0);
+    textLength = 0;
+
+    /* ---------- 4. Thema fuer Thema anhaengen ---------- */
+
+    for (i = 0; i < topicCount; i++) {
+        /* Die Liste nur kurz locken, sie soll nicht im Weg liegen */
+        topics = (DBGroupAndItem *) MemLock(topicsHandle);
+        topicId = topics[i];
+        MemUnlock(topicsHandle);
+
+        error = ReadLoadTopic(helpFile, topicId, map.HFM_compressType,
+                              &topicHandle, &topicSize);
+        if (error == HE_MEMORY) break;
+        if (error == HE_OK) {
+            if (TransferParseTopic((byte *) MemLock(topicHandle), topicSize,
+                                   &parts)) {
+                TransferAppendTopic(&parts, goodTopics == 0,
+                                    ReadFindTopicName(helpFile, map.HFM_names,
+                                                      topicId));
+                goodTopics++;
+                if (TransferEstimateLines(&parts) > MAX_LINES_ON_A4 &&
+                    pageMode == PAGE_MODE_AUTO) pageMode = PAGE_MODE_LONG;
+            }
+            MemUnlock(topicHandle);
+            MemFree(topicHandle);
+        }
+        /* Ein beschaedigtes Thema ist kein Grund aufzuhoeren */
+        error = HE_OK;
+    }
+    info->HI_topics = goodTopics;
+    info->HI_unreadable = topicCount - goodTopics;
+    if (error == HE_OK && !goodTopics) error = HE_DAMAGED;
+
+    /* ---------- 5. Kopfblock schreiben ---------- */
+
+    if (error == HE_OK) {
+        TransferAppendText(&endOfText, 1);
+        TransferAppendEndRuns();
+        *headerBlockPtr = TransferWriteHeader(
+            helpFile, namesBlock,
+            TransferMakePageSetup(pageMode == PAGE_MODE_LONG));
+        for (i = 0; i < RUN_KINDS; i++)
+            if (elementBlocks[i]) TransferMakeChainBlock(elementBlocks[i]);
+        TransferMakeChainBlock(namesBlock);
+    } else {
+        TransferFree();
+    }
+    MemFree(topicsHandle);
+    VMClose(helpFile, FILE_NO_ERRORS);
+    return error;
+}
+
+#pragma code_seg()

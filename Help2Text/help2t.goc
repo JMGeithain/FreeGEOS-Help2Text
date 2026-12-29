@@ -1,0 +1,877 @@
+/***********************************************************************
+ *
+ *  PROJEKT:       Help2Text 1.2 fuer FreeGEOS
+ *  MODUL:         Hauptprogramm
+ *  DATEI:         help2t.goc
+ *  AUTOR:         Johannes Moeller, Syhra, 2026
+ *  LIZENZ:        SPDX-License-Identifier: Apache-2.0
+ *
+ *  BESCHREIBUNG:
+ *  Macht aus einer fertigen PC/GEOS-Hilfedatei (USERDATA\HELP) wieder ein
+ *  GeoWrite-Dokument, das man bearbeiten und mit dem Hilfe-Editor von
+ *  GeoWrite erneut in eine Hilfedatei umwandeln kann. Text, Schriften,
+ *  Absaetze, Bilder, Kontexte und Verweise bleiben erhalten.
+ *
+ *  DATEIEN:
+ *      help2t.goc      diese Datei: Fenster, Texte, globale Variablen und
+ *                      unten die Nachrichten (@method)
+ *      h2lesen.goh     Modul Read: Hilfedatei oeffnen, pruefen, lesen
+ *      h2schr.goh      Modul Transfer: Themen zu einem Text zusammensetzen
+ *      h2geow.goh      Modul Write: Text an GeoWrite uebergeben
+ *      h2icon.goh      Programmsymbol
+ *      h2logo.goh      Logo im Info-Fenster
+ *      DocMsg/         eine Nachricht in Assembler, die GOC nicht kann
+ *
+ *  ABLAUF:
+ *      Hilfedatei links angeklickt
+ *          MSG_H2T_SOURCE_SELECTED   Datei pruefen (ReadHelpInfo), Zahl der
+ *                                    Themen in die Statuszeile schreiben
+ *      Knopf "Umwandeln"
+ *          MSG_H2T_CONVERT           Themen in eine temporaere Datei
+ *                                    schreiben (TransferBuild), GeoWrite
+ *                                    starten (WriteSendImport)
+ *      GeoWrite hat den Text
+ *          MSG_H2T_IMPORT_DONE       speichern lassen (WriteSendSaveAs)
+ *      GeoWrite hat gespeichert
+ *          MSG_H2T_SAVE_DONE         aufraeumen, Ergebnis melden
+ *
+ *  NAMEN:
+ *  Sie folgen den "Naming Conventions" im GEOS-Handbuch (Concepts, 4.2.3):
+ *      H2TProcessClass     Klassen: Programm, Oberklasse, "Class"
+ *      H2TStatusText       Objekte: Programm und Aufgabe
+ *      MSG_H2T_CONVERT     Nachrichten
+ *      ReadLoadTopic       Funktionen: Modul und Aufgabe
+ *      PAGE_MODE_AUTO      Konstanten
+ *      sourceName          Variablen
+ *      HI_topics           Felder: Kuerzel der Struktur und Name
+ *      ...Handle, ...Ptr   Speicher-Handle, Zeiger auf ein Ergebnis
+ *      ...Block            Block in einer VM-Datei
+ *
+ *  SIEHE AUCH:
+ *  Aufbau der Hilfedatei: Include/helpFile.def. Erzeugt wird sie von
+ *  Appl/GeoWrite/Document/documentHelp.asm.
+ *
+ ***********************************************************************/
+
+@include <stdapp.goh>
+@include <iacp.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/clipbrd.goh>
+@include <Objects/gDocGrpC.goh>
+@include <impex.goh>
+#include <vm.h>
+#include <dbase.h>
+#include <hugearr.h>
+#include <chunkarr.h>
+#include <lmem.h>
+#include <file.h>
+#include <compress.h>
+#include <Ansi/string.h>
+
+/***********************************************************************
+ *              Konstanten und Strukturen
+ ***********************************************************************/
+
+/* Fehlernummern: Rueckgabe von ReadHelpInfo und TransferBuild. Die
+ * Reihenfolge muss zu den Texten in errorStrings (weiter unten) passen. */
+typedef enum {
+    HE_OK,
+    HE_OPEN,                    /* Hilfedatei laesst sich nicht oeffnen */
+    HE_NOHELP,                  /* keine Hilfedatei */
+    HE_VERSION,                 /* unbekannte Fassung des Formats */
+    HE_EMPTY,                   /* enthaelt keine Themen */
+    HE_DAMAGED,                 /* Aufbau passt nicht */
+    HE_MEMORY,                  /* Speicher reicht nicht */
+    HE_TEMP,                    /* keine temporaere Datei moeglich */
+    HE_NOWRITE,                 /* GeoWrite nicht gefunden */
+    HE_SAVE                     /* Dokument nicht gespeichert */
+} HelpError;
+
+/* Seitenlaenge, Auswahl in H2TPageModeList */
+#define PAGE_MODE_AUTO          0   /* lang, wenn noetig, sonst A4 */
+#define PAGE_MODE_A4            1
+#define PAGE_MODE_LONG          2
+
+/* Ab wann "automatisch" die lange Seite nimmt. Ein Thema muss ganz auf eine
+ * Seite passen, sonst schneidet GeoWrite es beim Erzeugen der Hilfe ab. */
+#define MAX_LINES_ON_A4         28  /* so viele Zeilen passen sicher */
+#define CHARS_PER_LINE          70  /* angenommene Zeichen je Zeile */
+#define TALL_PICTURE_HEIGHT     250 /* hoehere Bilder (in Punkt) */
+
+/* Name unserer eigenen Hilfe in USERDATA\HELP */
+#define HELP_FILE_NAME          "Help2Text Hilfe"
+
+/* Laenge der Puffer fuer Statuszeile und Zahlen (mit 0 am Ende) */
+#define STATUS_BUFFER_SIZE      80
+#define NUMBER_BUFFER_SIZE      8
+
+/* Art einer Meldung fuer UIShowMessage zusammensetzen:
+ * type = CDT_... (Symbol), buttons = GIT_... (Knoepfe) */
+#define DIALOG_FLAGS(type, buttons) \
+    (((type) << CDBF_DIALOG_TYPE_OFFSET) | \
+     ((buttons) << CDBF_INTERACTION_TYPE_OFFSET))
+
+/* Was in einer Hilfedatei ist bzw. was umgewandelt wurde */
+typedef struct {
+    word    HI_topics;          /* Themen (Seiten) */
+    word    HI_graphics;        /* Bilder */
+    word    HI_unreadable;      /* ausgelassene Themen, nicht lesbar */
+} HelpInfo;
+
+/***********************************************************************
+ *              Klassen und Nachrichten
+ ***********************************************************************/
+
+/* Das Programm selbst (Prozess-Objekt). Hier laeuft die ganze Umwandlung. */
+@class H2TProcessClass, GenProcessClass;
+
+    /* Aus der Oberflaeche */
+    @message (GEN_FILE_SELECTOR_NOTIFICATION_MSG) MSG_H2T_SOURCE_SELECTED;
+    @message void MSG_H2T_CONVERT();
+
+    /* Von GeoWrite: Text uebernommen, Dokument gespeichert */
+    @message void MSG_H2T_IMPORT_DONE(ImpexTranslationParams *params = ss:bp);
+    @message void MSG_H2T_SAVE_DONE();
+
+    /* Von H2TApplicationClass: GeoWrite wurde beendet, bevor alles fertig
+     * war; Beenden abgelehnt, in der Statuszeile darauf hinweisen */
+    @message void MSG_H2T_WRITE_LOST();
+    @message void MSG_H2T_SHOW_WAIT();
+@endc;
+
+/* Anwendungs-Objekt. Achtet darauf, dass Help2Text nicht beendet wird,
+ * solange GeoWrite noch aus der temporaeren Datei liest, und merkt, wenn
+ * GeoWrite aussteigt. */
+@class H2TApplicationClass, GenApplicationClass;
+@endc;
+
+/* neverSaved: Der Prozess-Zustand wird nicht in eine Datei gesichert */
+@classdecl H2TProcessClass, neverSaved;
+@classdecl H2TApplicationClass;
+
+/***********************************************************************
+ *              Programm, Symbol, Texte
+ ***********************************************************************/
+
+@start AppResource;
+
+/* Wurzel des Objektbaums. ATTR_GEN_HELP_FILE nennt die Hilfe, die das
+ * Fragezeichen in der Titelleiste oeffnet. */
+@object H2TApplicationClass H2TApp = {
+    GI_visMoniker = list { @H2TTextMoniker, @H2TLargeIconMoniker,
+                           @H2TSmallIconMoniker, @H2TTinyIconMoniker,
+                           @H2TMiniIconMoniker };
+    GI_comp = @H2TPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @H2TPrimary;
+    ATTR_GEN_HELP_FILE = HELP_FILE_NAME;
+}
+
+/* Name des Programms, wo kein Symbol gezeigt wird */
+@visMoniker H2TTextMoniker = "Help2Text";
+
+@end AppResource;
+
+@start ICONRESOURCE, data;
+@include "h2icon.goh"
+@include "h2logo.goh"
+@end ICONRESOURCE;
+
+/* Alle Meldungen - im ResEdit uebersetzbar. \001 und \002 sind Platzhalter
+ * fuer Dateiname und Zahl. Umlaute im GEOS-Zeichensatz als Oktalzahl:
+ * \212 = ae, \232 = oe, \237 = ue, \200 \205 \206 = Ae Oe Ue, \247 = ss,
+ * \343 \322 = Anfuehrungszeichen unten und oben. */
+@start StringsUI, data;
+
+/* Statuszeile, hoechstens STATUS_BUFFER_SIZE - 1 Zeichen */
+@chunk char StatusChooseString[] =
+    "Bitte links eine Hilfedatei anklicken.";
+@chunk char StatusTopicsString[] =
+    " Themen, ";
+@chunk char StatusTopicString[] =
+    " Thema, ";
+@chunk char StatusPicturesString[] =
+    " Bilder";
+@chunk char StatusPictureString[] =
+    " Bild";
+@chunk char StatusReadingString[] =
+    "Hilfedatei wird gelesen ...";
+@chunk char StatusGeoWriteString[] =
+    "GeoWrite \237bernimmt den Text ...";
+@chunk char StatusWaitString[] =
+    "Bitte warten, GeoWrite arbeitet noch. Zum Abbrechen nochmals beenden.";
+@chunk char StatusDoneString[] =
+    "Fertig: ";
+
+/* Rueckfragen und Hinweise */
+@chunk char ReplaceString[] =
+    "\343\001\322 gibt es in diesem Ordner schon. Soll die Datei ersetzt werden?";
+@chunk char EnterNameString[] =
+    "Bitte einen Namen f\237r das GeoWrite-Dokument eingeben.";
+@chunk char SameFileString[] =
+    "Das GeoWrite-Dokument w\237rde die Hilfedatei \343\001\322 \237berschreiben. Bitte einen anderen Ordner oder Namen w\212hlen.";
+@chunk char FileInUseString[] =
+    "\343\001\322 l\212sst sich nicht ersetzen. Ist die Datei noch in GeoWrite ge\232ffnet?";
+
+@chunk char IncompleteString[] =
+    "\343\001\322 wurde gespeichert, ist aber nicht vollst\212ndig. Themen, die sich nicht lesen lie\247en: \002";
+
+/* Fehler, siehe errorStrings */
+@chunk char ErrorOpenString[] =
+    "Die Hilfedatei \343\001\322 l\212sst sich nicht \232ffnen.";
+@chunk char ErrorNoHelpString[] =
+    "\343\001\322 ist keine PC/GEOS-Hilfedatei.";
+@chunk char ErrorVersionString[] =
+    "\343\001\322 hat ein Format, das Help2Text nicht kennt.";
+@chunk char ErrorEmptyString[] =
+    "\343\001\322 enth\212lt keine Hilfethemen.";
+@chunk char ErrorDamagedString[] =
+    "\343\001\322 ist besch\212digt und kann nicht umgewandelt werden.";
+@chunk char ErrorMemoryString[] =
+    "Der Arbeitsspeicher reicht nicht aus, um \343\001\322 umzuwandeln.";
+@chunk char ErrorTempFileString[] =
+    "\343\001\322 kann nicht umgewandelt werden: Es l\212sst sich keine tempor\212re Datei anlegen. Ist der Datentr\212ger voll?";
+@chunk char ErrorNoGeoWriteString[] =
+    "GeoWrite l\212sst sich nicht starten. Help2Text braucht GeoWrite, um \343\001\322 zu speichern.";
+@chunk char ErrorSaveString[] =
+    "GeoWrite konnte \343\001\322 nicht speichern. Falls der Text dort zu sehen ist, bitte von Hand speichern.";
+
+@end StringsUI;
+
+/***********************************************************************
+ *              Hauptfenster
+ ***********************************************************************/
+
+@start Interface;
+
+/* Aufbau von oben nach unten: Menue, zwei Dateilisten nebeneinander, Name
+ * und Seitenlaenge, Statuszeile, Knopf. Das Info-Fenster haengt nur hier,
+ * damit die UI es kennt; zu sehen ist es erst auf Wunsch. */
+@object GenPrimaryClass H2TPrimary = {
+    GI_attrs = @default | GA_KBD_SEARCH_PATH;
+    GI_comp = @H2TFileMenu, @H2TSelectorRow, @H2TNameRow, @H2TStatusText, @H2TButtonRow,
+              @H2TAboutDialog;
+    HINT_SIZE_WINDOW_AS_DESIRED;
+    HINT_CENTER_WINDOW;
+    ATTR_GEN_HELP_CONTEXT = "TOC";
+}
+
+/* ---------- Datei (Beenden fuegt die UI selbst an) ---------- */
+
+@object GenInteractionClass H2TFileMenu = {
+    GI_attrs = @default | GA_KBD_SEARCH_PATH;
+    GI_comp = @H2TAboutTrigger;
+    GII_visibility = GIV_POPUP;
+    ATTR_GEN_INTERACTION_GROUP_TYPE = (GIGT_FILE_MENU);
+}
+
+@object GenTriggerClass H2TAboutTrigger = {
+    GI_visMoniker = 'I', "Info \237ber Help2Text";
+    GTI_destination = @H2TAboutDialog;
+    GTI_actionMsg = MSG_GEN_INTERACTION_INITIATE;
+    HINT_TRIGGER_BRINGS_UP_WINDOW;
+}
+
+/* Info-Fenster wie bei Rechner, Metronom und Fahrschule */
+@object GenInteractionClass H2TAboutDialog = {
+    GI_visMoniker = "Info \237ber Help2Text";
+    GI_comp = @H2TAboutNameGlyph, @H2TAboutVersionGlyph, @H2TAboutLogoGlyph,
+              @H2TAboutCopyrightGlyph, @H2TAboutAuthorGlyph, @H2TAboutHelpersGlyph,
+              @H2TAboutHelperNamesGlyph, @H2TAboutOKTrigger;
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_MODAL | GIA_NOT_USER_INITIATABLE;
+    HINT_CENTER_CHILDREN_HORIZONTALLY;
+}
+
+@object GenGlyphClass H2TAboutNameGlyph = { GI_visMoniker = "Help2Text"; }
+@object GenGlyphClass H2TAboutVersionGlyph = { GI_visMoniker = "Version 1.2"; }
+@object GenGlyphClass H2TAboutLogoGlyph = { GI_visMoniker = list { @H2TAboutLogoMoniker }; }
+@object GenGlyphClass H2TAboutCopyrightGlyph = { GI_visMoniker = "2026 \251 by M\232llerjaner"; }
+@object GenGlyphClass H2TAboutAuthorGlyph = { GI_visMoniker = "Johannes M\232ller, Syhra"; }
+@object GenGlyphClass H2TAboutHelpersGlyph = { GI_visMoniker = "Programmiert mit Hilfe von KI"; }
+@object GenGlyphClass H2TAboutHelperNamesGlyph = { GI_visMoniker = "(Muse, Claude und ChatGPT)"; }
+
+/* VMO_CANCEL: auch Esc schliesst das Fenster */
+@object GenTriggerClass H2TAboutOKTrigger = {
+    GI_visMoniker = @VMO_CANCEL, "OK";
+    GI_attrs = @default | GA_SIGNAL_INTERACTION_COMPLETE;
+    HINT_SEEK_REPLY_BAR;
+    HINT_DEFAULT_DEFAULT_ACTION;
+}
+
+/* ---------- Quelle und Ziel nebeneinander ---------- */
+
+/* Haelt die beiden Dateilisten in einer Zeile */
+@object GenInteractionClass H2TSelectorRow = {
+    GI_comp = @H2TSourceBox, @H2TDestBox;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+}
+
+@object GenInteractionClass H2TSourceBox = {
+    GI_visMoniker = "Hilfedatei";
+    GI_comp = @H2TSourceSelector;
+    HINT_DRAW_IN_BOX;
+}
+/* Zeigt nur Dateien mit der Kennung der Hilfedateien (hlpf) */
+@object GenFileSelectorClass H2TSourceSelector = {
+    GFSI_fileCriteria = FSFC_DIRS | FSFC_GEOS_NON_EXECUTABLES;
+    GFSI_destination = process;
+    GFSI_notificationMsg = MSG_H2T_SOURCE_SELECTED;
+    ATTR_GEN_PATH_DATA = { SP_HELP_FILES, "" };
+    ATTR_GEN_FILE_SELECTOR_TOKEN_MATCH = { "hlpf", MANUFACTURER_ID_GEOWORKS };
+    HINT_FILE_SELECTOR_NUMBER_OF_FILES_TO_SHOW = 11;
+    HINT_DEFAULT_FOCUS;
+}
+
+@object GenInteractionClass H2TDestBox = {
+    GI_visMoniker = "Speichern in";
+    GI_comp = @H2TDestSelector;
+    HINT_DRAW_IN_BOX;
+}
+/* Gespeichert wird in dem Ordner, der hier geoeffnet ist. Vorhandene
+ * GeoWrite-Dokumente (WDAT) sind zur Orientierung zu sehen. */
+@object GenFileSelectorClass H2TDestSelector = {
+    GFSI_fileCriteria = FSFC_DIRS | FSFC_GEOS_NON_EXECUTABLES;
+    GFSI_attrs = @default | FSA_SHOW_FILES_DISABLED;
+    ATTR_GEN_PATH_DATA = { SP_DOCUMENT, "" };
+    ATTR_GEN_FILE_SELECTOR_TOKEN_MATCH = { "WDAT", MANUFACTURER_ID_GEOWORKS };
+    HINT_FILE_SELECTOR_NUMBER_OF_FILES_TO_SHOW = 11;
+}
+
+/* ---------- Name, Status, Knoepfe ---------- */
+
+/* GeoWrite benennt eine Hilfedatei nach dem Dokument, darum wird der Name
+ * der Hilfe als Dokumentname vorgeschlagen. */
+@object GenInteractionClass H2TNameRow = {
+    GI_comp = @H2TNameText, @H2TPageModeGlyph, @H2TPageModeList;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+    HINT_CENTER_CHILDREN_VERTICALLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTextClass H2TNameText = {
+    GI_visMoniker = 'D', "Name des Dokuments:";
+    GTXI_maxLength = FILE_LONGNAME_LENGTH;
+    GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT;
+    HINT_FIXED_SIZE = { SST_AVG_CHAR_WIDTHS | 24, 0, 0 };
+}
+/* Seitenlaenge: Aus jedem Thema muss beim Erzeugen der Hilfe eine Seite
+ * werden, siehe h2schr.goh */
+@object GenGlyphClass H2TPageModeGlyph = { GI_visMoniker = "Seiten:"; }
+@object GenItemGroupClass H2TPageModeList = {
+    GI_comp = @H2TPageAutoItem, @H2TPageA4Item, @H2TPageLongItem;
+    GIGI_selection = PAGE_MODE_AUTO;
+    HINT_ITEM_GROUP_MINIMIZE_SIZE;
+    HINT_ITEM_GROUP_DISPLAY_CURRENT_SELECTION;
+}
+@object GenItemClass H2TPageAutoItem = { GI_visMoniker = 'a', "automatisch"; GII_identifier = PAGE_MODE_AUTO; }
+@object GenItemClass H2TPageA4Item   = { GI_visMoniker = '4', "A4";          GII_identifier = PAGE_MODE_A4; }
+@object GenItemClass H2TPageLongItem = { GI_visMoniker = 'l', "extralang";   GII_identifier = PAGE_MODE_LONG; }
+
+/* Statuszeile: Hinweise, Zahl der Themen und Bilder, Fortschritt */
+@object GenTextClass H2TStatusText = {
+    GTXI_text = "Bitte links eine Hilfedatei anklicken.";
+    GI_attrs = @default | GA_READ_ONLY;
+    GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+
+@object GenInteractionClass H2TButtonRow = {
+    GI_attrs = @default | GA_KBD_SEARCH_PATH;
+    GI_comp = @H2TConvertTrigger;
+    HINT_CENTER_CHILDREN_HORIZONTALLY;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+/* grau, bis eine brauchbare Hilfedatei gewaehlt ist */
+@object GenTriggerClass H2TConvertTrigger = {
+    GI_visMoniker = 'U', "Umwandeln";
+    GI_states = @default & ~GS_ENABLED;
+    GTI_destination = process;
+    GTI_actionMsg = MSG_H2T_CONVERT;
+}
+
+@end Interface;
+
+/***********************************************************************
+ *              Globale Variablen
+ ***********************************************************************/
+
+static PathName     sourcePath;         /* Ordner der Hilfedatei */
+static DiskHandle   sourceDisk;         /* und ihr Datentraeger */
+static FileLongName sourceName;         /* gewaehlte Hilfedatei, "" = keine */
+static PathName     destPath;           /* Ordner fuer das Dokument */
+static DiskHandle   destDisk;
+static Boolean      quitRefused;        /* Beenden schon einmal abgelehnt? */
+static HelpInfo     helpInfo;           /* Zahlen zur gewaehlten Hilfedatei */
+
+/* Reihenfolge wichtig: Transfer benutzt Read, Write benutzt Transfer */
+@include "h2lesen.goh"
+@include "h2schr.goh"
+@include "h2geow.goh"
+
+/***********************************************************************
+ *              Modul UI: Meldungen und Statuszeile
+ ***********************************************************************/
+
+/* Texte zu den Fehlernummern HelpError, beginnend mit HE_OPEN */
+static const optr errorStrings[] = {
+    @ErrorOpenString, @ErrorNoHelpString, @ErrorVersionString,
+    @ErrorEmptyString, @ErrorDamagedString, @ErrorMemoryString,
+    @ErrorTempFileString, @ErrorNoGeoWriteString, @ErrorSaveString
+};
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UIShowMessage
+ *
+ *  BESCHREIBUNG:  Zeigt eine Meldung und wartet auf die Antwort.
+ *
+ *  PARAMETER:     message - Text im Block StringsUI
+ *                 flags   - Art der Meldung, siehe DIALOG_FLAGS
+ *                 arg1    - ersetzt \001 im Text, NULL = kommt nicht vor
+ *                 arg2    - ersetzt \002 im Text, NULL = kommt nicht vor
+ *
+ *  RUECKGABE:     gewaehlter Knopf (IC_YES, IC_NO, IC_OK ...)
+ *
+ *  HINWEISE:      UserStandardDialog erwartet die Parameter in umgekehrter
+ *                 Reihenfolge: erst arg2, dann arg1.
+ *
+ ***********************************************************************/
+static word
+UIShowMessage(optr message, word flags, char *arg1, char *arg2)
+{
+    word response;
+
+    MemLock(OptrToHandle(message));
+    response = UserStandardDialog(NULL, NULL, arg2, arg1,
+                                  (char *) LMemDeref(message), flags);
+    MemUnlock(OptrToHandle(message));
+    return response;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UIAppendString
+ *
+ *  BESCHREIBUNG:  Haengt einen Text aus StringsUI an.
+ *
+ *  PARAMETER:     buffer - Text mit 0 am Ende, muss gross genug sein
+ *                 string - Text im Block StringsUI
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+static void
+UIAppendString(char *buffer, optr string)
+{
+    MemLock(OptrToHandle(string));
+    strcat(buffer, (char *) LMemDeref(string));
+    MemUnlock(OptrToHandle(string));
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UIAppendNumber
+ *
+ *  BESCHREIBUNG:  Haengt eine Zahl an, dezimal und ohne fuehrende Nullen.
+ *
+ *  PARAMETER:     buffer - Text mit 0 am Ende, muss gross genug sein
+ *                 number - die Zahl
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+static void
+UIAppendNumber(char *buffer, word number)
+{
+    UtilHex32ToAscii(buffer + strlen(buffer), (dword) number,
+                     UHTAF_NULL_TERMINATE);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UISetStatus
+ *
+ *  BESCHREIBUNG:  Schreibt einen Text in die Statuszeile.
+ *
+ *  PARAMETER:     text - Text mit 0 am Ende, "" = Zeile leeren
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+static void
+UISetStatus(char *text)
+{
+    @call H2TStatusText::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UIEnableConvert
+ *
+ *  BESCHREIBUNG:  Gibt den Knopf "Umwandeln" frei oder zeigt ihn grau.
+ *
+ *  PARAMETER:     enable - TRUE = freigeben
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+static void
+UIEnableConvert(Boolean enable)
+{
+    if (enable) @send H2TConvertTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else        @send H2TConvertTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UIShowInfo
+ *
+ *  BESCHREIBUNG:  Schreibt die Zahl der Themen und Bilder in die
+ *                 Statuszeile, z.B. "Fertig: 37 Themen, 2 Bilder".
+ *
+ *  PARAMETER:     info   - die Zahlen
+ *                 isDone - TRUE = "Fertig: " davor
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+static void
+UIShowInfo(HelpInfo *info, Boolean isDone)
+{
+    char status[STATUS_BUFFER_SIZE];
+
+    status[0] = 0;
+    if (isDone) UIAppendString(status, @StatusDoneString);
+    UIAppendNumber(status, info->HI_topics);
+    if (info->HI_topics == 1) UIAppendString(status, @StatusTopicString);
+    else UIAppendString(status, @StatusTopicsString);
+    UIAppendNumber(status, info->HI_graphics);
+    if (info->HI_graphics == 1) UIAppendString(status, @StatusPictureString);
+    else UIAppendString(status, @StatusPicturesString);
+    UISetStatus(status);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UISetStatusString
+ *
+ *  BESCHREIBUNG:  Schreibt einen Text aus StringsUI in die Statuszeile.
+ *
+ *  PARAMETER:     string - Text im Block StringsUI, hoechstens
+ *                          STATUS_BUFFER_SIZE - 1 Zeichen
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+static void
+UISetStatusString(optr string)
+{
+    char status[STATUS_BUFFER_SIZE];
+
+    status[0] = 0;
+    UIAppendString(status, string);
+    UISetStatus(status);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UIShowError
+ *
+ *  BESCHREIBUNG:  Meldet einen Fehler und gibt die Oberflaeche wieder frei.
+ *
+ *  PARAMETER:     error    - Fehlernummer, nicht HE_OK
+ *                 fileName - Datei, um die es geht
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+static void
+UIShowError(HelpError error, char *fileName)
+{
+    UISetStatus("");
+    UIEnableConvert(TRUE);
+    UIShowMessage(errorStrings[error - HE_OPEN],
+                  DIALOG_FLAGS(CDT_ERROR, GIT_NOTIFICATION), fileName, NULL);
+}
+
+/***********************************************************************
+ *              Nachrichten an H2TProcessClass
+ ***********************************************************************/
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_H2T_SOURCE_SELECTED fuer H2TProcessClass
+ *
+ *  BESCHREIBUNG:  In der linken Liste wurde etwas angeklickt. Prueft die
+ *                 Hilfedatei und schreibt in die Statuszeile, was darin
+ *                 ist. Ein Doppelklick wandelt sie gleich um.
+ *
+ *  PARAMETER:     entryFlags - GenFileSelectorEntryFlags: Was wurde
+ *                              gewaehlt, und wie?
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+@method H2TProcessClass, MSG_H2T_SOURCE_SELECTED
+{
+    FileLongName selectedName;
+    HelpError    error;
+
+    if (writeConnection) return;        /* GeoWrite arbeitet noch */
+
+    /* Ordner oder gar nichts gewaehlt? */
+    sourceName[0] = 0;
+    if ((entryFlags & (GFSEF_NO_ENTRIES | GFSEF_ERROR)) ||
+        GFS_GET_ENTRY_TYPE(entryFlags) != GFSET_FILE) {
+        UIEnableConvert(FALSE);
+        UISetStatusString(@StatusChooseString);
+        return;
+    }
+
+    @call H2TSourceSelector::MSG_GEN_FILE_SELECTOR_GET_SELECTION(selectedName);
+    @call H2TSourceSelector::MSG_GEN_PATH_GET(sourcePath, sizeof(sourcePath));
+    sourceDisk = @call H2TSourceSelector::MSG_GEN_PATH_GET_DISK_HANDLE();
+
+    error = ReadHelpInfo(selectedName, &helpInfo);
+    if (error != HE_OK) {
+        UIShowError(error, selectedName);
+        UIEnableConvert(FALSE);         /* UIShowError gibt ihn frei */
+        return;
+    }
+
+    /* Der Name der Hilfe ist auch der Vorschlag fuer das Dokument */
+    strcpy(sourceName, selectedName);
+    UIShowInfo(&helpInfo, FALSE);
+    @call H2TNameText::MSG_VIS_TEXT_REPLACE_ALL_PTR(selectedName, 0);
+    UIEnableConvert(TRUE);
+    if (entryFlags & GFSEF_OPEN) @send oself::MSG_H2T_CONVERT();
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_H2T_CONVERT fuer H2TProcessClass
+ *
+ *  BESCHREIBUNG:  Wandelt die gewaehlte Hilfedatei um (Knopf "Umwandeln").
+ *
+ *  PARAMETER:     keine; die Hilfedatei steht in sourceName
+ *  RUECKGABE:     nichts
+ *
+ *  ABLAUF:        1. Namen des Dokuments holen und pruefen.
+ *                 2. Darf eine vorhandene Datei ersetzt werden?
+ *                 3. Transfer-Item erzeugen und an GeoWrite uebergeben.
+ *
+ *  HINWEISE:      Danach arbeitet GeoWrite allein weiter. Es geht mit
+ *                 MSG_H2T_IMPORT_DONE weiter.
+ *
+ ***********************************************************************/
+@method H2TProcessClass, MSG_H2T_CONVERT
+{
+    VMBlockHandle headerBlock;
+    HelpError     error;
+    word          i;
+
+    if (!sourceName[0] || writeConnection) return;
+
+    /* 1. Leerzeichen am Anfang und Ende des Namens entfernen */
+    @call H2TNameText::MSG_VIS_TEXT_GET_ALL_PTR(documentName);
+    for (i = 0; documentName[i] == ' '; i++) ;
+    if (i) memmove(documentName, documentName + i,
+                   strlen(documentName + i) + 1);
+    for (i = strlen(documentName); i && documentName[i - 1] == ' '; )
+        documentName[--i] = 0;
+    if (!documentName[0]) {
+        UIShowMessage(@EnterNameString,
+                      DIALOG_FLAGS(CDT_NOTIFICATION, GIT_NOTIFICATION),
+                      NULL, NULL);
+        return;
+    }
+
+    /* 2. Die Hilfedatei selbst darf nicht ueberschrieben werden */
+    @call H2TDestSelector::MSG_GEN_PATH_GET(destPath, sizeof(destPath));
+    destDisk = @call H2TDestSelector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    if (!LocalCmpStringsNoCase(documentName, sourceName, 0) &&
+        FileComparePaths(sourcePath, sourceDisk, destPath, destDisk) ==
+            PCT_EQUAL) {
+        UIShowMessage(@SameFileString,
+                      DIALOG_FLAGS(CDT_WARNING, GIT_NOTIFICATION),
+                      documentName, NULL);
+        return;
+    }
+
+    /* Ein altes Dokument vorher loeschen. Klappt das nicht, ist es meist
+     * noch in GeoWrite geoeffnet. */
+    if (WriteDocumentExists()) {
+        if (UIShowMessage(@ReplaceString,
+                          DIALOG_FLAGS(CDT_QUESTION, GIT_AFFIRMATION),
+                          documentName, NULL) != IC_YES) return;
+        FilePushDir();
+        FileSetCurrentPath(destDisk, destPath);
+        i = FileDelete(documentName);   /* 0 = geloescht */
+        FilePopDir();
+        if (i) {
+            UIShowMessage(@FileInUseString,
+                          DIALOG_FLAGS(CDT_WARNING, GIT_NOTIFICATION),
+                          documentName, NULL);
+            return;
+        }
+    }
+
+    /* 3. Umwandeln */
+    UISetStatusString(@StatusReadingString);
+    UIEnableConvert(FALSE);
+    quitRefused = FALSE;
+    @call H2TApp::MSG_GEN_APPLICATION_MARK_BUSY();
+    error = TransferBuild(
+        @call H2TPageModeList::MSG_GEN_ITEM_GROUP_GET_SELECTION(),
+        &helpInfo, &headerBlock);
+    if (error == HE_OK) {
+        UISetStatusString(@StatusGeoWriteString);
+        if (!WriteSendImport(headerBlock)) {
+            WriteDisconnect();
+            error = HE_NOWRITE;
+        }
+    }
+    @call H2TApp::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+    if (error != HE_OK)
+        UIShowError(error, error == HE_NOWRITE ? documentName : sourceName);
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_H2T_IMPORT_DONE fuer H2TProcessClass
+ *
+ *  BESCHREIBUNG:  GeoWrite hat den Text in ein neues Dokument uebernommen.
+ *                 Jetzt soll es das Dokument speichern.
+ *
+ *  PARAMETER:     params - dieselben Angaben wie in WriteSendImport, hier
+ *                          nicht gebraucht
+ *  RUECKGABE:     nichts; es geht mit MSG_H2T_SAVE_DONE weiter
+ *
+ ***********************************************************************/
+@method H2TProcessClass, MSG_H2T_IMPORT_DONE
+{
+    if (writeConnection) WriteSendSaveAs();
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_H2T_SAVE_DONE fuer H2TProcessClass
+ *
+ *  BESCHREIBUNG:  GeoWrite ist mit dem Speichern fertig, oder es ging
+ *                 schief. Raeumt auf und meldet das Ergebnis.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+@method H2TProcessClass, MSG_H2T_SAVE_DONE
+{
+    char number[NUMBER_BUFFER_SIZE];
+
+    if (!writeConnection) return;
+    if (WriteDocumentExists()) WriteSendSave();
+    WriteDisconnect();
+
+    /* Das neue Dokument soll in der rechten Liste erscheinen */
+    @call H2TDestSelector::MSG_GEN_FILE_SELECTOR_RESCAN();
+    if (!WriteDocumentExists()) {
+        UIShowError(HE_SAVE, documentName);
+        return;
+    }
+    UIShowInfo(&helpInfo, TRUE);
+    UIEnableConvert(TRUE);
+
+    /* Fehlen Themen, weil sie beschaedigt waren? */
+    if (helpInfo.HI_unreadable) {
+        number[0] = 0;
+        UIAppendNumber(number, helpInfo.HI_unreadable);
+        UIShowMessage(@IncompleteString,
+                      DIALOG_FLAGS(CDT_WARNING, GIT_NOTIFICATION),
+                      documentName, number);
+    }
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_H2T_WRITE_LOST fuer H2TProcessClass
+ *
+ *  BESCHREIBUNG:  GeoWrite wurde beendet, ohne das Dokument zu speichern.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+@method H2TProcessClass, MSG_H2T_WRITE_LOST
+{
+    if (!writeConnection) return;
+    WriteDisconnect();
+    UIShowError(HE_SAVE, documentName);
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_H2T_SHOW_WAIT fuer H2TProcessClass
+ *
+ *  BESCHREIBUNG:  Bittet in der Statuszeile um Geduld, weil Help2Text noch
+ *                 nicht beendet werden kann.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+@method H2TProcessClass, MSG_H2T_SHOW_WAIT
+{
+    UISetStatusString(@StatusWaitString);
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_GEN_PROCESS_CLOSE_APPLICATION fuer H2TProcessClass
+ *
+ *  BESCHREIBUNG:  Das Programm wird beendet: Verbindung zu GeoWrite
+ *                 schliessen, Transferdatei loeschen.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     Block mit dem Zustand des Programms, von der Oberklasse
+ *
+ ***********************************************************************/
+@method H2TProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    WriteDisconnect();
+    return @callsuper();
+}
+
+/***********************************************************************
+ *              Nachrichten an H2TApplicationClass
+ ***********************************************************************/
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_META_QUIT fuer H2TApplicationClass
+ *
+ *  BESCHREIBUNG:  Das Programm soll beendet werden. Solange GeoWrite noch
+ *                 aus der Transferdatei liest, geht das erst beim zweiten
+ *                 Versuch.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+@method H2TApplicationClass, MSG_META_QUIT
+{
+    if (writeConnection && !quitRefused) {
+        quitRefused = TRUE;
+        @send process::MSG_H2T_SHOW_WAIT();
+        return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_META_IACP_LOST_CONNECTION fuer H2TApplicationClass
+ *
+ *  BESCHREIBUNG:  Die Gegenseite einer IACP-Verbindung ist weg. Bei unserer
+ *                 eigenen Verbindung kann das nur GeoWrite sein.
+ *
+ *  PARAMETER:     connection - die unterbrochene Verbindung
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+@method H2TApplicationClass, MSG_META_IACP_LOST_CONNECTION
+{
+    if (connection == writeConnection) @send process::MSG_H2T_WRITE_LOST();
+    else @callsuper();
+}

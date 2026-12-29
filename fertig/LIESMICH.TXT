@@ -1,0 +1,29 @@
+HELP2TEXT 1.2 FöR FREEGEOS
+==========================
+
+Macht aus einer fertigen PC/GEOS-Hilfedatei wieder ein GeoWrite-Dokument,
+das sich bearbeiten und erneut in eine Hilfedatei umwandeln lÑsst.
+
+INSTALLATION
+  HELP2T.GEO in den Ordner WORLD kopieren und "Help2Text" îffnen.
+  H2THILFE.000 (Hilfe) in den Ordner USERDATA\HELP kopieren.
+  GeoWrite muss installiert sein.
+  HELP2TEC.GEO ist die FehlerprÅf-Version fÅr ein EC-System.
+
+BEDIENUNG
+  1. Links die Hilfedatei anklicken.
+  2. Rechts den Ordner fÅr das Dokument îffnen.
+  3. "Umwandeln" drÅcken. Das Dokument bleibt in GeoWrite offen.
+
+  Seiten: "automatisch" nimmt sehr lange Seiten, sobald ein Thema lang ist,
+  denn in eine neue Hilfe kommt von jedem Thema nur die erste Seite.
+  Zum Ausdrucken "A4" wÑhlen.
+
+WIEDER EINE HILFEDATEI DARAUS MACHEN
+  1. GEOS.INI, Abschnitt [configure]:  helpEditor = true
+  2. GeoWrite: Options, Change Program Level, Fine Tune, Help Editor
+  3. Text Ñndern, dann Help Editor, Generate Help File
+  Die neue Hilfe hei·t wie das Dokument und ersetzt eine gleichnamige in
+  USERDATA\HELP. Vorher eine Kopie des Originals anlegen!
+
+2026 (c) Johannes Mîller, Syhra - Apache-Lizenz 2.0

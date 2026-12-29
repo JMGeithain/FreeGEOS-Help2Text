@@ -1,0 +1,212 @@
+/***********************************************************************
+ *
+ *  PROJEKT:       Help2Text 1.2 fuer FreeGEOS
+ *  MODUL:         Write - Zusammenspiel mit GeoWrite
+ *  DATEI:         h2geow.goh  (wird von help2t.goc eingebunden)
+ *
+ *  FUNKTIONEN:
+ *      WriteSendImport         GeoWrite starten, Text uebergeben
+ *      WriteSendSaveAs         neues Dokument unter seinem Namen speichern
+ *      WriteSendSave           nochmals speichern
+ *      WriteDisconnect         Verbindung schliessen und aufraeumen
+ *      WriteDocumentExists     gibt es das Dokument schon?
+ *
+ *  BESCHREIBUNG:
+ *  Help2Text startet GeoWrite ueber IACP (Inter-Application Communication
+ *  Protocol) oder spricht es an, wenn es schon laeuft. Nachrichten zwischen
+ *  Programmen warten nicht auf eine Antwort. Darum besteht der Ablauf aus
+ *  drei Schritten, und GeoWrite meldet sich nach jedem zurueck:
+ *
+ *   1. WriteSendImport   GeoWrite holt das Transfer-Item in ein neues
+ *                        Dokument. Dieselbe Nachricht schickt auch der
+ *                        eingebaute Import. Danach kommt
+ *                        MSG_H2T_IMPORT_DONE.
+ *   2. WriteSendSaveAs   Das neue Dokument speichert sich unter dem
+ *                        gewuenschten Namen. Danach kommt
+ *                        MSG_H2T_SAVE_DONE.
+ *   3. WriteDisconnect   Verbindung schliessen, Transferdatei loeschen.
+ *                        Das Dokument bleibt in GeoWrite offen.
+ *
+ *  SIEHE AUCH:    CInclude/iacp.goh, DocMsg/docmsgManager.asm
+ *
+ ***********************************************************************/
+
+#pragma code_seg("WriteCode")
+
+/* Steht in DocMsg/docmsgManager.asm, dort ist auch erklaert, warum */
+extern EventHandle _pascal RecordSaveAs(DocumentCommonParams *docParams);
+
+/***********************************************************************
+ *              Globale Variablen
+ ***********************************************************************/
+
+/* Verbindung zu GeoWrite. Solange sie nicht 0 ist, laeuft eine Umwandlung;
+ * daran erkennt das ganze Programm, ob GeoWrite noch arbeitet. */
+static IACPConnection writeConnection;
+
+static FileLongName   documentName;     /* Name des neuen Dokuments */
+
+/***********************************************************************
+ *
+ *  FUNKTION:      WriteSendImport
+ *
+ *  BESCHREIBUNG:  Startet GeoWrite, falls noetig, und uebergibt ihm das
+ *                 Transfer-Item.
+ *
+ *  PARAMETER:     headerBlock - Kopfblock des Items, von TransferBuild;
+ *                               die Datei steht in transferFile
+ *
+ *  RUECKGABE:     TRUE  = unterwegs, GeoWrite antwortet mit
+ *                         MSG_H2T_IMPORT_DONE
+ *                 FALSE = GeoWrite nicht gefunden
+ *
+ *  HINWEISE:      Die Transferdatei muss offen bleiben, bis GeoWrite sich
+ *                 gemeldet hat.
+ *
+ ***********************************************************************/
+static Boolean
+WriteSendImport(VMBlockHandle headerBlock)
+{
+    /* Kennung, unter der GeoWrite als IACP-Server angemeldet ist */
+    static const GeodeToken geoWriteToken =
+        { {'W','P','0','0'}, MANUFACTURER_ID_GEOWORKS };
+    MemHandle              launchBlock;
+    word                   serverCount = 0;
+    ImpexTranslationParams params;
+    EventHandle            event;
+
+    launchBlock = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+    if (!launchBlock) return FALSE;
+    writeConnection = IACPConnect((GeodeToken *) &geoWriteToken,
+                                  IACPSM_USER_INTERACTIBLE | IACPCF_FIRST_ONLY,
+                                  launchBlock, NullOptr, &serverCount);
+    if (!writeConnection) return FALSE;
+
+    /* So uebergeben auch die Importfilter ihren Text: Wo liegt er, was ist
+     * es, und wer soll danach Bescheid bekommen? */
+    memset(&params, 0, sizeof(params));
+    params.ITP_impexOD         = ConstructOptr(GeodeGetProcessHandle(), 0);
+    params.ITP_returnMsg       = MSG_H2T_IMPORT_DONE;
+    params.ITP_dataClass       = IDC_TEXT;
+    params.ITP_transferVMFile  = transferFile;
+    params.ITP_transferVMChain = VMCHAIN_MAKE_FROM_VM_BLOCK(headerBlock);
+    params.ITP_manufacturerID  = MANUFACTURER_ID_GEOWORKS;
+    params.ITP_clipboardFormat = CIF_TEXT;
+    event = @record GenDocumentGroupClass::
+                        MSG_GEN_DOCUMENT_GROUP_IMPORT_NEW_DOC(&params);
+    IACPSendMessage(writeConnection, event, TO_APP_MODEL, 0, IACPS_CLIENT);
+    return TRUE;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      WriteSendSaveAs
+ *
+ *  BESCHREIBUNG:  Laesst das neue Dokument unter documentName im Zielordner
+ *                 (destPath, destDisk) speichern.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts; am Ende kommt MSG_H2T_SAVE_DONE
+ *
+ *  HINWEISE:      MSG_GEN_DOCUMENT_SAVE_AS meldet sich nicht zurueck. Darum
+ *                 geht eine zweite Nachricht hinterher: Das Dokument soll
+ *                 uns MSG_H2T_SAVE_DONE schicken. GeoWrite arbeitet seine
+ *                 Nachrichten der Reihe nach ab, also ist das Speichern
+ *                 dann vorbei. Ob es geklappt hat, zeigt erst
+ *                 WriteDocumentExists.
+ *
+ ***********************************************************************/
+static void
+WriteSendSaveAs(void)
+{
+    DocumentCommonParams docParams;
+    EventHandle          event;
+
+    memset(&docParams, 0, sizeof(docParams));
+    strcpy(docParams.DCP_name, documentName);
+    strcpy(docParams.DCP_path, destPath);
+    docParams.DCP_diskHandle = destDisk;
+    docParams.DCP_flags = DOF_SAVE_AS_OVERWRITE_EXISTING_FILE;
+    event = RecordSaveAs(&docParams);
+    IACPSendMessage(writeConnection, event, TO_APP_MODEL, 0, IACPS_CLIENT);
+
+    /* Die Fertigmeldung steckt als Paket in einer Nachricht an das
+     * Dokument, das sie dann an uns abschickt. */
+    event = @record process::MSG_H2T_SAVE_DONE();
+    event = @record GenDocumentClass::MSG_META_DISPATCH_EVENT(event, 0);
+    IACPSendMessage(writeConnection, event, TO_APP_MODEL, 0, IACPS_CLIENT);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      WriteSendSave
+ *
+ *  BESCHREIBUNG:  Laesst das Dokument ein zweites Mal speichern.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      GeoWrite kennzeichnet das Dokument nach dem Import als
+ *                 geaendert, und zwar erst nach unserem ersten Speichern.
+ *                 Ohne diesen Schritt wuerde es beim Schliessen fragen, ob
+ *                 die Aenderungen gesichert werden sollen.
+ *
+ ***********************************************************************/
+static void
+WriteSendSave(void)
+{
+    EventHandle event;
+
+    event = @record GenDocumentClass::MSG_GEN_DOCUMENT_SAVE();
+    IACPSendMessage(writeConnection, event, TO_APP_MODEL, 0, IACPS_CLIENT);
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      WriteDisconnect
+ *
+ *  BESCHREIBUNG:  Schliesst die Verbindung zu GeoWrite und loescht die
+ *                 Transferdatei.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      Darf jederzeit aufgerufen werden, auch ohne Verbindung.
+ *
+ ***********************************************************************/
+static void
+WriteDisconnect(void)
+{
+    if (writeConnection) IACPShutdown(writeConnection, NullOptr);
+    writeConnection = 0;
+    TransferFree();
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      WriteDocumentExists
+ *
+ *  BESCHREIBUNG:  Prueft, ob es documentName im Zielordner schon gibt.
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     TRUE = vorhanden
+ *
+ *  HINWEISE:      FileGetAttributes legt den Fehler im Thread ab. Bei
+ *                 anderen Fehlern (z.B. Datei ist geoeffnet) gibt es die
+ *                 Datei, darum zaehlt nur "nicht gefunden".
+ *
+ ***********************************************************************/
+static Boolean
+WriteDocumentExists(void)
+{
+    word error;
+
+    FilePushDir();
+    FileSetCurrentPath(destDisk, destPath);
+    FileGetAttributes(documentName);
+    error = ThreadGetError();
+    FilePopDir();
+    return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+}
+
+#pragma code_seg()

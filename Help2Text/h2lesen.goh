@@ -1,0 +1,533 @@
+/***********************************************************************
+ *
+ *  PROJEKT:       Help2Text 1.2 fuer FreeGEOS
+ *  MODUL:         Read - Hilfedatei lesen
+ *  DATEI:         h2lesen.goh  (wird von help2t.goc eingebunden)
+ *
+ *  FUNKTIONEN:
+ *      ReadOpenHelpFile        Hilfedatei oeffnen und pruefen
+ *      ReadIsValidItem         gibt es dieses DB-Item wirklich?
+ *      ReadCollectTopics       alle Themen in der richtigen Reihenfolge
+ *      ReadFindTopicName       Name (Kontext) zu einem Thema suchen
+ *      ReadCountUsedElements   belegte Elemente zaehlen
+ *      ReadLoadTopic           ein Thema laden und entpacken
+ *      ReadHelpInfo            Themen und Bilder fuer die Statuszeile
+ *
+ *  BESCHREIBUNG:
+ *  Eine Hilfedatei ist eine VM-Datei mit der Kennung "hlpf". Darin liegen:
+ *
+ *    das Map-Item (HelpFileMap) mit Verweisen auf fuenf Element-Arrays
+ *      HFM_names         Namen: Kontexte und Namen anderer Hilfedateien.
+ *                        Gehoert zu einem Kontext eine Seite, steht dort
+ *                        auch, in welchem DB-Item ihr Text liegt.
+ *      HFM_charAttrs     alle vorkommenden Zeichenformate
+ *      HFM_paraAttrs     alle vorkommenden Absatzformate
+ *      HFM_types         alle Kombinationen aus Kontext und Verweis
+ *      HFM_graphics      alle Bilder (GStrings)
+ *
+ *    je Thema ein DB-Item, meist gepackt
+ *      word flags        VisTextSaveDBFlags: Welche Teile folgen?
+ *      word laenge       danach der Text mit 0 am Ende
+ *      word laenge       danach die Laeufe der Zeichenformate
+ *      word laenge       danach die Laeufe der Absatzformate
+ *      word laenge       danach die Laeufe der Kontexte und Verweise
+ *      word laenge       danach die Laeufe der Bilder
+ *
+ *  BEGRIFFE:
+ *    Element   Eintrag in einem Element-Array, etwa ein Zeichenformat.
+ *              Gleiche Formate stehen dort nur einmal.
+ *    Token     Nummer eines Elements.
+ *    Lauf      (Run) sagt: "Ab Zeichen n gilt das Element mit Token m."
+ *    Kontext   Name eines Themas. Damit rufen Programme ihre Hilfe auf.
+ *
+ *  SIEHE AUCH:    Include/helpFile.def, Include/Internal/dbaseInt.def
+ *
+ ***********************************************************************/
+
+#pragma code_seg("ReadCode")
+
+/***********************************************************************
+ *              Aufbau der Hilfedatei
+ ***********************************************************************/
+
+/* Map-Item der Hilfedatei, entspricht HelpFileMapBlock in helpFile.def */
+typedef struct {
+    word            HFM_protocolMajor;  /* Fassung des Formats */
+    word            HFM_protocolMinor;
+    word            HFM_flags;          /* HFM_FLAG_STUDIO */
+    byte            HFM_compressType;   /* HELP_COMPRESS_... */
+    word            HFM_dictionary;     /* hier nicht gebraucht */
+    VMBlockHandle   HFM_names;          /* Element-Arrays, siehe oben */
+    VMBlockHandle   HFM_charAttrs;
+    VMBlockHandle   HFM_paraAttrs;
+    VMBlockHandle   HFM_types;
+    VMBlockHandle   HFM_graphics;       /* 0 = Hilfe ohne Bilder */
+    byte            HFM_reserved[32];
+} HelpFileMap;
+
+#define HELP_PROTOCOL_MAJOR     2       /* die einzige bekannte Fassung */
+#define HFM_FLAG_STUDIO         0x8000  /* Buch von Condo Studio: anderer
+                                         * Aufbau, geht hier nicht */
+#define HELP_COMPRESS_NONE      0       /* Themen sind nicht gepackt */
+#define HELP_COMPRESS_PKZIP     2       /* mit der Bibliothek compress */
+
+#define TOC_CONTEXT             "TOC"   /* Kontext des Inhaltsverzeichnisses */
+#define TOC_CONTEXT_LENGTH      3
+
+/* Kleinstes sinnvolles Thema: Flags und eine Laengenangabe */
+#define MIN_TOPIC_SIZE          4
+
+/* Mehr Namen passen nicht in einen Block; schuetzt vor Unsinn in der Datei */
+#define MAX_NAMES               8000
+
+/***********************************************************************
+ *              Innerer Aufbau einer DB-Gruppe
+ *
+ *  Nur fuer ReadIsValidItem. Der Kernel stellt diese Angaben in C nicht
+ *  bereit, sie stehen in Include/Internal/dbaseInt.def.
+ ***********************************************************************/
+
+#define DB_GROUP_HEADER_SIZE    16      /* davor kann kein Eintrag stehen */
+#define DBGH_ITEM_BLOCKS        6       /* Kopf der Liste der Item-Bloecke */
+
+#define DBII_BLOCK              0       /* Eintrag eines Items: */
+#define DBII_CHUNK              2       /*   Glied der Liste, Chunk-Handle */
+#define DBII_SIZE               4
+
+#define DBIBI_NEXT              0       /* Glied der Liste: */
+#define DBIBI_BLOCK             2       /*   naechstes Glied, VM-Block */
+#define DBIBI_SIZE              6
+
+#define MAX_ITEM_BLOCKS         2000    /* Ende bei kaputter Ringliste */
+
+/* Wort aus einem Block lesen, offset in Byte */
+#define WORD_AT(base, offset)   (*(word *) ((base) + (offset)))
+
+/* Ist ein Element frei, also geloescht? Dann ist das oberste Byte des
+ * Referenzzaehlers 0xff. WAAH_high ist vorzeichenbehaftet, daher (byte). */
+#define FREE_ELEMENT_MARK       0xff
+#define IS_FREE_ELEMENT(element) \
+    ((byte) ((RefElementHeader *) (element))->REH_refCount.WAAH_high == \
+     FREE_ELEMENT_MARK)
+
+/***********************************************************************
+ *
+ *  FUNKTION:      ReadOpenHelpFile
+ *
+ *  BESCHREIBUNG:  Oeffnet eine Hilfedatei nur zum Lesen und prueft, ob
+ *                 Help2Text ihr Format kennt.
+ *
+ *  PARAMETER:     fileName    - Dateiname; der Ordner steht in den globalen
+ *                               Variablen sourcePath und sourceDisk
+ *                 helpFilePtr - bekommt das Handle der offenen Datei
+ *                 map         - bekommt eine Kopie des Map-Items
+ *
+ *  RUECKGABE:     HE_OK oder Fehlernummer
+ *
+ *  HINWEISE:      Nur bei HE_OK ist die Datei offen. Der Aufrufer schliesst
+ *                 sie mit VMClose.
+ *
+ ***********************************************************************/
+static HelpError
+ReadOpenHelpFile(char *fileName, VMFileHandle *helpFilePtr, HelpFileMap *map)
+{
+    VMFileHandle    helpFile;
+    GeodeToken      fileToken;
+    HelpFileMap    *mapPtr;
+    DBGroupAndItem  mapItem;
+    HelpError       error = HE_OK;
+
+    FilePushDir();
+    FileSetCurrentPath(sourceDisk, sourcePath);
+    helpFile = VMOpen(fileName, VMAF_FORCE_READ_ONLY | VMAF_FORCE_DENY_WRITE,
+                      VMO_OPEN, 0);
+    FilePopDir();
+    if (!helpFile) return HE_OPEN;
+
+    /* Erst die Kennung pruefen: Bei fremden VM-Dateien hat das Map-Item
+     * einen ganz anderen Inhalt. */
+    if (FileGetHandleExtAttributes(helpFile, FEA_TOKEN, &fileToken,
+                                   sizeof(fileToken)) ||
+        memcmp(fileToken.GT_chars, "hlpf", TOKEN_CHARS_LENGTH))
+        error = HE_NOHELP;
+    else if ((mapItem = DBGetMap(helpFile)) == 0)
+        error = HE_DAMAGED;
+    else {
+        /* Das Map-Item kopieren, damit es nicht gelockt bleiben muss */
+        mapPtr = (HelpFileMap *) DBLockUngrouped(helpFile, mapItem);
+        *map = *mapPtr;
+        DBUnlock(mapPtr);
+
+        if (map->HFM_protocolMajor != HELP_PROTOCOL_MAJOR ||
+            (map->HFM_flags & HFM_FLAG_STUDIO) ||
+            (map->HFM_compressType != HELP_COMPRESS_NONE &&
+             map->HFM_compressType != HELP_COMPRESS_PKZIP))
+            error = HE_VERSION;
+        else if (!map->HFM_names || !map->HFM_charAttrs ||
+                 !map->HFM_paraAttrs || !map->HFM_types)
+            error = HE_DAMAGED;         /* nur Bilder duerfen fehlen */
+    }
+
+    if (error != HE_OK) VMClose(helpFile, FILE_NO_ERRORS);
+    else *helpFilePtr = helpFile;
+    return error;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      ReadIsValidItem
+ *
+ *  BESCHREIBUNG:  Prueft, ob es ein DB-Item in der Datei wirklich gibt.
+ *
+ *  PARAMETER:     helpFile - offene Hilfedatei
+ *                 topicId  - Gruppe (obere 16 Bit) und Item (untere 16 Bit)
+ *
+ *  RUECKGABE:     TRUE = vorhanden, DBLock ist erlaubt
+ *
+ *  ABLAUF:        1. Die Gruppe muss ein Gruppenblock sein.
+ *                 2. Der Eintrag des Items muss auf ein Glied in der Liste
+ *                    der Item-Bloecke zeigen.
+ *                 3. In diesem Item-Block muss es den Chunk geben.
+ *
+ *  HINWEISE:      In manchen Hilfedateien (GeoManager, deutsches GeoWrite)
+ *                 stehen bei Namen, zu denen es keine Seite gibt, alte oder
+ *                 zufaellige Zahlen statt 0. DBLock prueft das nicht und
+ *                 wuerde das System abstuerzen lassen.
+ *
+ ***********************************************************************/
+static Boolean
+ReadIsValidItem(VMFileHandle helpFile, DBGroupAndItem topicId)
+{
+    VMBlockHandle    groupBlock = (VMBlockHandle) (topicId >> 16);
+    VMBlockHandle    itemBlock = 0;
+    word             item = (word) topicId;     /* Offset im Gruppenblock */
+    word             listEntry;                 /* Glied, zu dem es gehoert */
+    word             itemChunk;                 /* Chunk-Handle des Items */
+    word             nextEntry;                 /* Glied, das dran ist */
+    word             count;
+    VMInfoStruct     blockInfo;
+    MemHandle        memHandle;
+    byte            *block;
+    LMemBlockHeader *lmemHeader;
+    Boolean          isValid = FALSE;
+
+    /* 1. Gruppe: VMInfo prueft auch, ob es das Block-Handle gibt */
+    if (!groupBlock || !VMInfo(helpFile, groupBlock, &blockInfo)) return FALSE;
+    if (blockInfo.userId != DB_GROUP_ID || (item & 1) ||
+        item < DB_GROUP_HEADER_SIZE || item > blockInfo.size - DBII_SIZE)
+        return FALSE;
+
+    /* 2. Eintrag lesen und sein Glied in der Liste suchen */
+    block = (byte *) VMLock(helpFile, groupBlock, &memHandle);
+    listEntry = WORD_AT(block, item + DBII_BLOCK);
+    itemChunk = WORD_AT(block, item + DBII_CHUNK);
+    nextEntry = WORD_AT(block, DBGH_ITEM_BLOCKS);
+    for (count = 0;
+         nextEntry && nextEntry <= blockInfo.size - DBIBI_SIZE &&
+         count < MAX_ITEM_BLOCKS;
+         count++) {
+        if (nextEntry == listEntry) {
+            itemBlock = WORD_AT(block, nextEntry + DBIBI_BLOCK);
+            break;
+        }
+        nextEntry = WORD_AT(block, nextEntry + DBIBI_NEXT);
+    }
+    VMUnlock(memHandle);
+    if (!itemBlock || !VMInfo(helpFile, itemBlock, &blockInfo) ||
+        blockInfo.userId != DB_ITEM_BLOCK_ID) return FALSE;
+
+    /* 3. Das Chunk-Handle muss in der Handle-Tabelle des Blocks liegen */
+    block = (byte *) VMLock(helpFile, itemBlock, &memHandle);
+    lmemHeader = (LMemBlockHeader *) block;
+    if (!(itemChunk & 1) && itemChunk >= lmemHeader->LMBH_offset &&
+        itemChunk < lmemHeader->LMBH_offset +
+                    2 * lmemHeader->LMBH_nHandles) {
+        /* Dort steht, wo der Chunk liegt: 0 = frei, 0xffff = leer. Beides
+         * ist kein Thema; 0xffff faellt durch den Vergleich mit size weg. */
+        count = WORD_AT(block, itemChunk);
+        isValid = count && count < blockInfo.size;
+    }
+    VMUnlock(memHandle);
+    return isValid;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      ReadCollectTopics
+ *
+ *  BESCHREIBUNG:  Sammelt die DB-Items aller Themen in der Reihenfolge, in
+ *                 der die Seiten im Dokument standen.
+ *
+ *  PARAMETER:     helpFile      - offene Hilfedatei
+ *                 namesBlock    - Block mit den Namen (HFM_names)
+ *                 topicCountPtr - bekommt die Zahl der Themen
+ *
+ *  RUECKGABE:     Speicherblock mit einem Feld aus DBGroupAndItem;
+ *                 0 = keine Themen oder kein Speicher
+ *
+ *  ABLAUF:        1. Alle Kontexte durchgehen, zu denen es eine Seite gibt.
+ *                 2. Nach Gruppe und Item sortieren.
+ *                 3. Doppelte entfernen, Inhaltsverzeichnis nach vorn.
+ *
+ *  HINWEISE:      Die Hilfedatei merkt sich die Reihenfolge der Seiten
+ *                 nicht. GeoWrite legt die Items aber Seite fuer Seite an,
+ *                 darum ergibt das Sortieren wieder die alte Reihenfolge.
+ *                 Den Speicherblock gibt der Aufrufer mit MemFree frei.
+ *
+ ***********************************************************************/
+static MemHandle
+ReadCollectTopics(VMFileHandle helpFile, VMBlockHandle namesBlock,
+                  word *topicCountPtr)
+{
+    MemHandle                namesHandle;
+    MemHandle                topicsHandle;
+    optr                     nameArray;
+    VisTextNameArrayElement *nameElement;
+    DBGroupAndItem          *topics;            /* das Ergebnis */
+    DBGroupAndItem           topicId;
+    DBGroupAndItem           tocId = 0;         /* Inhaltsverzeichnis */
+    word                     i, j;
+    word                     gap;               /* Abstand beim Shellsort */
+    word                     nameCount;
+    word                     elementSize;
+    word                     topicCount = 0;
+    word                     dataSize;          /* Daten vor jedem Namen */
+    char                    *name;
+
+    *topicCountPtr = 0;
+    VMLock(helpFile, namesBlock, &namesHandle);
+    nameArray = ConstructOptr(namesHandle, VM_ELEMENT_ARRAY_CHUNK);
+    nameCount = ChunkArrayGetCount(nameArray);
+    if (!nameCount || nameCount > MAX_NAMES ||
+        !(topicsHandle = MemAlloc(nameCount * sizeof(DBGroupAndItem),
+                                  HF_SWAPABLE, HAF_STANDARD))) {
+        VMUnlock(namesHandle);
+        return 0;
+    }
+    topics = (DBGroupAndItem *) MemLock(topicsHandle);
+
+    /* 1. Kontexte mit Seite sammeln */
+    dataSize = ((NameArrayHeader *) LMemDeref(nameArray))->NAH_dataSize;
+    for (i = 0; i < nameCount; i++) {
+        nameElement = (VisTextNameArrayElement *)
+            ChunkArrayElementToPtr(nameArray, i, &elementSize);
+        if (IS_FREE_ELEMENT(nameElement)) continue;
+        if (nameElement->VTNAE_data.VTND_type != VTNT_CONTEXT ||
+            !nameElement->VTNAE_data.VTND_helpText) continue;
+        topicId = nameElement->VTNAE_data.VTND_helpText;
+        if (!ReadIsValidItem(helpFile, topicId)) continue;
+        topics[topicCount++] = topicId;
+
+        /* Der Name steht hinter den Daten, ohne 0 am Ende. Seine Laenge
+         * ergibt sich aus der Groesse des Elements. */
+        name = (char *) nameElement + sizeof(NameArrayElement) + dataSize;
+        if (elementSize == sizeof(NameArrayElement) + dataSize +
+                           TOC_CONTEXT_LENGTH &&
+            !memcmp(name, TOC_CONTEXT, TOC_CONTEXT_LENGTH)) tocId = topicId;
+    }
+    VMUnlock(namesHandle);
+
+    /* 2. Shellsort. Die Gruppe steht in den oberen 16 Bit, ein einfacher
+     *    Vergleich ordnet deshalb nach Gruppe und dann nach Item. */
+    for (gap = topicCount / 2; gap; gap /= 2)
+        for (i = gap; i < topicCount; i++) {
+            topicId = topics[i];
+            for (j = i; j >= gap && topics[j - gap] > topicId; j -= gap)
+                topics[j] = topics[j - gap];
+            topics[j] = topicId;
+        }
+
+    /* 3. Mehrere Namen koennen zum selben Item gehoeren: nur einmal nehmen */
+    for (i = j = 0; i < topicCount; i++)
+        if (!i || topics[i] != topics[i - 1]) topics[j++] = topics[i];
+    topicCount = j;
+
+    /* Inhaltsverzeichnis nach vorn, die Themen davor ruecken eins weiter */
+    if (tocId) {
+        for (i = 0; i < topicCount && topics[i] != tocId; i++) ;
+        for (; i; i--) topics[i] = topics[i - 1];
+        topics[0] = tocId;
+    }
+    MemUnlock(topicsHandle);
+
+    if (!topicCount) {
+        MemFree(topicsHandle);
+        return 0;
+    }
+    *topicCountPtr = topicCount;
+    return topicsHandle;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      ReadFindTopicName
+ *
+ *  BESCHREIBUNG:  Sucht den Kontext, der auf ein Thema zeigt.
+ *
+ *  PARAMETER:     helpFile   - offene Hilfedatei
+ *                 namesBlock - Block mit den Namen (HFM_names)
+ *                 topicId    - DB-Item des Themas
+ *
+ *  RUECKGABE:     Token des ersten passenden Namens,
+ *                 CA_NULL_ELEMENT = keiner
+ *
+ ***********************************************************************/
+static word
+ReadFindTopicName(VMFileHandle helpFile, VMBlockHandle namesBlock,
+                  DBGroupAndItem topicId)
+{
+    MemHandle                namesHandle;
+    optr                     nameArray;
+    VisTextNameArrayElement *nameElement;
+    word                     i;
+    word                     nameCount;
+    word                     elementSize;
+    word                     foundToken = CA_NULL_ELEMENT;
+
+    VMLock(helpFile, namesBlock, &namesHandle);
+    nameArray = ConstructOptr(namesHandle, VM_ELEMENT_ARRAY_CHUNK);
+    nameCount = ChunkArrayGetCount(nameArray);
+    for (i = 0; i < nameCount && foundToken == CA_NULL_ELEMENT; i++) {
+        nameElement = (VisTextNameArrayElement *)
+            ChunkArrayElementToPtr(nameArray, i, &elementSize);
+        if (!IS_FREE_ELEMENT(nameElement) &&
+            nameElement->VTNAE_data.VTND_type == VTNT_CONTEXT &&
+            nameElement->VTNAE_data.VTND_helpText == topicId) foundToken = i;
+    }
+    VMUnlock(namesHandle);
+    return foundToken;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      ReadCountUsedElements
+ *
+ *  BESCHREIBUNG:  Zaehlt die belegten Elemente eines Element-Arrays.
+ *                 ChunkArrayGetCount zaehlt auch die freien mit.
+ *
+ *  PARAMETER:     helpFile     - offene Hilfedatei
+ *                 elementBlock - Block mit dem Element-Array, 0 = keiner
+ *
+ *  RUECKGABE:     Zahl der belegten Elemente
+ *
+ ***********************************************************************/
+static word
+ReadCountUsedElements(VMFileHandle helpFile, VMBlockHandle elementBlock)
+{
+    MemHandle elementHandle;
+    optr      elementArray;
+    word      i;
+    word      elementCount;
+    word      elementSize;
+    word      usedCount = 0;
+
+    if (!elementBlock) return 0;
+    VMLock(helpFile, elementBlock, &elementHandle);
+    elementArray = ConstructOptr(elementHandle, VM_ELEMENT_ARRAY_CHUNK);
+    elementCount = ChunkArrayGetCount(elementArray);
+    for (i = 0; i < elementCount; i++)
+        if (!IS_FREE_ELEMENT(ChunkArrayElementToPtr(elementArray, i,
+                                                    &elementSize)))
+            usedCount++;
+    VMUnlock(elementHandle);
+    return usedCount;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      ReadLoadTopic
+ *
+ *  BESCHREIBUNG:  Laedt die Daten eines Themas in den Speicher und entpackt
+ *                 sie, wenn noetig.
+ *
+ *  PARAMETER:     helpFile       - offene Hilfedatei
+ *                 topicId        - DB-Item des Themas
+ *                 compressType   - HFM_compressType aus dem Map-Item
+ *                 topicHandlePtr - bekommt den Speicherblock mit den Daten
+ *                 topicSizePtr   - bekommt ihre Laenge in Byte
+ *
+ *  RUECKGABE:     HE_OK, HE_DAMAGED oder HE_MEMORY
+ *
+ *  HINWEISE:      Nur bei HE_OK gibt es den Speicherblock. Der Aufrufer
+ *                 gibt ihn mit MemFree frei.
+ *                 Gepackte Items beginnen mit einem Wort: der Laenge der
+ *                 entpackten Daten.
+ *
+ ***********************************************************************/
+static HelpError
+ReadLoadTopic(VMFileHandle helpFile, DBGroupAndItem topicId, byte compressType,
+              MemHandle *topicHandlePtr, word *topicSizePtr)
+{
+    byte      *itemData;                /* so steht es in der Datei */
+    byte      *topicData;               /* entpackt */
+    optr       itemRef;
+    word       itemSize;
+    word       topicSize;
+    MemHandle  topicHandle;
+    HelpError  error = HE_OK;
+
+    itemData = (byte *) DBLockGetRefUngrouped(helpFile, topicId, &itemRef);
+    itemSize = LMemGetChunkSize(itemRef);
+    if (compressType) {
+        topicSize = itemSize > sizeof(word) ? *(word *) itemData : 0;
+    } else {
+        topicSize = itemSize;
+    }
+
+    if (topicSize < MIN_TOPIC_SIZE) error = HE_DAMAGED;
+    else if (!(topicHandle = MemAlloc(topicSize, HF_SWAPABLE, HAF_STANDARD)))
+        error = HE_MEMORY;
+    else {
+        topicData = (byte *) MemLock(topicHandle);
+        if (!compressType) memcpy(topicData, itemData, topicSize);
+        else if (CompressDecompress(CLF_SOURCE_IS_BUFFER | CLF_DEST_IS_BUFFER |
+                                    CLF_DECOMPRESS | CLF_MOSTLY_ASCII,
+                                    0, itemData + sizeof(word),
+                                    itemSize - sizeof(word),
+                                    0, topicData) != topicSize)
+            error = HE_DAMAGED;
+        MemUnlock(topicHandle);
+        if (error != HE_OK) MemFree(topicHandle);
+    }
+    DBUnlock(itemData);
+    *topicHandlePtr = topicHandle;
+    *topicSizePtr = topicSize;
+    return error;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      ReadHelpInfo
+ *
+ *  BESCHREIBUNG:  Prueft eine Hilfedatei und zaehlt, was darin ist. Wird
+ *                 aufgerufen, sobald links eine Datei angeklickt ist.
+ *
+ *  PARAMETER:     fileName - Dateiname, Ordner in sourcePath, sourceDisk
+ *                 info     - bekommt die Zahl der Themen und Bilder
+ *
+ *  RUECKGABE:     HE_OK oder Fehlernummer
+ *
+ ***********************************************************************/
+static HelpError
+ReadHelpInfo(char *fileName, HelpInfo *info)
+{
+    VMFileHandle helpFile;
+    HelpFileMap  map;
+    MemHandle    topicsHandle;
+    HelpError    error;
+
+    info->HI_topics = info->HI_graphics = info->HI_unreadable = 0;
+    if ((error = ReadOpenHelpFile(fileName, &helpFile, &map)) != HE_OK)
+        return error;
+
+    /* Hier interessiert nur die Anzahl, nicht die Liste selbst */
+    topicsHandle = ReadCollectTopics(helpFile, map.HFM_names, &info->HI_topics);
+    if (topicsHandle) MemFree(topicsHandle);
+    else error = HE_EMPTY;
+
+    info->HI_graphics = ReadCountUsedElements(helpFile, map.HFM_graphics);
+    VMClose(helpFile, FILE_NO_ERRORS);
+    return error;
+}
+
+#pragma code_seg()

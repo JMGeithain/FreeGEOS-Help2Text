@@ -1,0 +1,303 @@
+/***********************************************************************
+ *
+ *  PROJEKT:       Help2Text 1.3.1 fuer FreeGEOS
+ *  MODUL:         Unpack - Themen entpacken
+ *  DATEI:         h2entp.goh  (wird von help2t.goc eingebunden)
+ *
+ *  FUNKTIONEN:
+ *      UnpackData              Einstieg: gepackte Daten entpacken
+ *      UnpackGetBits           naechste Bits aus den gepackten Daten
+ *      UnpackDecode            naechstes Zeichen eines Huffman-Codes
+ *      UnpackMakeCode          Tabelle fuer einen Huffman-Code anlegen
+ *
+ *  BESCHREIBUNG:
+ *  Die Themen einer Hilfedatei sind mit der "PKWARE Data Compression
+ *  Library" gepackt. PC/GEOS hat dafuer die Bibliothek compress. Help2Text
+ *  entpackt trotzdem selbst, aus zwei Gruenden:
+ *
+ *    - compress braucht fuer jeden Aufruf 12,6 KB Speicher am Stueck. Ist
+ *      er gerade nicht frei, liefert sie nur "0 Byte". Das sieht genauso aus
+ *      wie eine beschaedigte Datei.
+ *    - compress zaehlt die Bytes in einer Variablen, die sich alle Programme
+ *      teilen, zum Teil ausserhalb ihrer Semaphore. Packt gleichzeitig ein
+ *      anderes Programm, stimmt die Laenge nicht.
+ *
+ *  FORMAT:
+ *    Byte 0      0 = Zeichen sind 8 Bit lang, 1 = Zeichen sind
+ *                Huffman-codiert (fuer Texte)
+ *    Byte 1      Zahl der unteren Bits einer Entfernung: 4, 5 oder 6
+ *    danach      Bitstrom, in jedem Byte das niederwertigste Bit zuerst:
+ *                  0 + Zeichen
+ *                  1 + Laenge + Entfernung: so viele Bytes noch einmal, die
+ *                      so weit zurueck schon in der Ausgabe stehen
+ *                Die Laenge UNPACK_END_LENGTH beendet die Daten.
+ *
+ *  Die Huffman-Codes stehen fest. Es genuegt, fuer jedes Zeichen die Laenge
+ *  seines Codes zu kennen, der Code selbst ergibt sich daraus.
+ *
+ ***********************************************************************/
+
+#pragma code_seg("ReadCode")
+
+#define UNPACK_MAX_BITS         13      /* laengster Huffman-Code */
+#define UNPACK_END_LENGTH       519     /* Kennung fuer das Ende */
+#define UNPACK_MIN_DICT_BITS    4
+#define UNPACK_MAX_DICT_BITS    6
+
+#define NUM_LITERALS            256     /* Zeichen */
+#define NUM_LENGTHS             16      /* Laengen-Codes */
+#define NUM_DISTANCES           64      /* Entfernungs-Codes */
+
+/* Ein Huffman-Code: symbols enthaelt alle Zeichen, geordnet nach der Laenge
+ * ihres Codes; counts sagt, wie viele es von jeder Laenge gibt. */
+typedef struct {
+    word    HC_counts[UNPACK_MAX_BITS + 1];
+    byte   *HC_symbols;
+} HuffmanCode;
+
+/***********************************************************************
+ *              Feste Tabellen des Formats
+ ***********************************************************************/
+
+/* Laengen der Codes, zusammengefasst: Die unteren 4 Bit sind die Laenge, die
+ * oberen 4 Bit sagen, wie oft sie noch einmal vorkommt. */
+static const byte literalLengths[] = {
+    11, 124, 8, 7, 28, 7, 188, 13, 76, 4, 10, 8, 12, 10, 12, 10, 8, 23, 8,
+    9, 7, 6, 7, 8, 7, 6, 55, 8, 23, 24, 12, 11, 7, 9, 11, 12, 6, 7, 22, 5,
+    7, 24, 6, 11, 9, 6, 7, 22, 7, 11, 38, 7, 9, 8, 25, 11, 8, 11, 9, 12,
+    8, 12, 5, 38, 5, 38, 5, 11, 7, 5, 6, 21, 6, 10, 53, 8, 7, 24, 10, 27,
+    44, 253, 253, 253, 252, 252, 252, 13, 12, 45, 12, 45, 12, 61, 12, 45,
+    44, 173
+};
+static const byte lengthLengths[]   = { 2, 35, 36, 53, 38, 23 };
+static const byte distanceLengths[] = { 2, 20, 53, 230, 247, 151, 248 };
+
+/* Kopierlaenge je Laengen-Code: Grundwert und Zahl der Bits, die noch dazu
+ * kommen */
+static const word lengthBases[NUM_LENGTHS] = {
+    3, 2, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 40, 72, 136, 264
+};
+static const byte lengthExtraBits[NUM_LENGTHS] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8
+};
+
+/***********************************************************************
+ *              Globale Variablen
+ ***********************************************************************/
+
+/* Die drei Codes; angelegt beim ersten Aufruf von UnpackData */
+static Boolean      codesReady;
+static HuffmanCode  literalCode, lengthCode, distanceCode;
+static byte         literalSymbols[NUM_LITERALS];
+static byte         lengthSymbols[NUM_LENGTHS];
+static byte         distanceSymbols[NUM_DISTANCES];
+
+/* Stand des Lesens */
+static byte        *packedData;         /* naechstes gepacktes Byte */
+static word         packedLeft;         /* so viele Bytes kommen noch */
+static word         bitBuffer;          /* angefangenes Byte */
+static word         bitsLeft;           /* unbenutzte Bits darin */
+static Boolean      unpackFailed;       /* Daten waren zu frueh zu Ende oder
+                                         * enthielten einen falschen Code */
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UnpackMakeCode
+ *
+ *  BESCHREIBUNG:  Legt die Tabelle fuer einen Huffman-Code an.
+ *
+ *  PARAMETER:     code       - bekommt die Tabelle
+ *                 symbols    - Platz fuer die Zeichen, eins je Code
+ *                 packed     - Laengen der Codes, siehe literalLengths
+ *                 packedSize - Zahl der Bytes in packed
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+static void
+UnpackMakeCode(HuffmanCode *code, byte *symbols, const byte *packed,
+               word packedSize)
+{
+    word codeLength;
+    word i;
+    word repeat;
+    word symbol;
+    word filled = 0;                    /* Zeichen in symbols */
+
+    code->HC_symbols = symbols;
+    /* Fuer jede Laenge die Zeichen einsammeln, die sie haben */
+    for (codeLength = 0; codeLength <= UNPACK_MAX_BITS; codeLength++) {
+        code->HC_counts[codeLength] = 0;
+        symbol = 0;
+        for (i = 0; i < packedSize; i++)
+            for (repeat = (packed[i] >> 4) + 1; repeat; repeat--, symbol++)
+                if ((packed[i] & 15) == codeLength) {
+                    symbols[filled++] = (byte) symbol;
+                    code->HC_counts[codeLength]++;
+                }
+    }
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UnpackGetBits
+ *
+ *  BESCHREIBUNG:  Liest die naechsten Bits.
+ *
+ *  PARAMETER:     count - Zahl der Bits, 0 bis 8
+ *
+ *  RUECKGABE:     die Bits, das zuerst gelesene ganz rechts
+ *
+ *  HINWEISE:      Sind die Daten zu Ende, wird unpackFailed gesetzt.
+ *
+ ***********************************************************************/
+static word
+UnpackGetBits(word count)
+{
+    word bits;
+
+    if (bitsLeft < count) {
+        if (!packedLeft) {
+            unpackFailed = TRUE;
+            return 0;
+        }
+        bitBuffer |= (word) *packedData++ << bitsLeft;
+        packedLeft--;
+        bitsLeft += 8;
+    }
+    bits = bitBuffer & ((1 << count) - 1);
+    bitBuffer >>= count;
+    bitsLeft -= count;
+    return bits;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UnpackDecode
+ *
+ *  BESCHREIBUNG:  Liest das naechste Huffman-codierte Zeichen.
+ *
+ *  PARAMETER:     huffman - Tabelle des Codes
+ *
+ *  RUECKGABE:     das Zeichen; bei einem Fehler 0, unpackFailed ist gesetzt
+ *
+ *  ABLAUF:        Die Codes gleicher Laenge sind aufeinander folgende
+ *                 Zahlen. Bit fuer Bit wird der Code laenger, bis er in den
+ *                 Bereich seiner Laenge faellt. In den Daten stehen alle Bits
+ *                 umgekehrt, darum das ^ 1.
+ *
+ ***********************************************************************/
+static word
+UnpackDecode(HuffmanCode *huffman)
+{
+    word code = 0;                      /* bisher gelesene Bits */
+    word firstCode = 0;                 /* kleinster Code dieser Laenge */
+    word firstIndex = 0;                /* sein Platz in HC_symbols */
+    word codeLength;
+    word count;
+
+    for (codeLength = 1; codeLength <= UNPACK_MAX_BITS; codeLength++) {
+        if (!bitsLeft) {
+            if (!packedLeft) break;
+            bitBuffer = *packedData++;
+            packedLeft--;
+            bitsLeft = 8;
+        }
+        code |= (bitBuffer & 1) ^ 1;
+        bitBuffer >>= 1;
+        bitsLeft--;
+
+        count = huffman->HC_counts[codeLength];
+        if (code < firstCode + count)
+            return huffman->HC_symbols[firstIndex + (code - firstCode)];
+        firstIndex += count;
+        firstCode = (firstCode + count) << 1;
+        code <<= 1;
+    }
+    unpackFailed = TRUE;
+    return 0;
+}
+
+/***********************************************************************
+ *
+ *  FUNKTION:      UnpackData
+ *
+ *  BESCHREIBUNG:  Entpackt Daten im Format der PKWARE Data Compression
+ *                 Library.
+ *
+ *  PARAMETER:     source     - gepackte Daten
+ *                 sourceSize - ihre Laenge
+ *                 dest       - bekommt die entpackten Daten
+ *                 destSize   - so lang muessen sie werden
+ *
+ *  RUECKGABE:     TRUE  = in Ordnung, genau destSize Bytes
+ *                 FALSE = Daten sind beschaedigt
+ *
+ *  HINWEISE:      Schreibt nie ueber destSize hinaus und liest nie ueber
+ *                 sourceSize hinaus. Braucht keinen weiteren Speicher: Was
+ *                 wiederholt wird, steht schon in dest.
+ *
+ ***********************************************************************/
+static Boolean
+UnpackData(byte *source, word sourceSize, byte *dest, word destSize)
+{
+    Boolean literalsAreCoded;
+    word    dictBits;                   /* untere Bits einer Entfernung */
+    word    symbol;
+    word    copyLength;
+    word    distance;
+    word    extraBits;
+    word    written = 0;                /* Bytes, die schon in dest stehen */
+
+    if (!codesReady) {
+        UnpackMakeCode(&literalCode, literalSymbols,
+                       literalLengths, sizeof(literalLengths));
+        UnpackMakeCode(&lengthCode, lengthSymbols,
+                       lengthLengths, sizeof(lengthLengths));
+        UnpackMakeCode(&distanceCode, distanceSymbols,
+                       distanceLengths, sizeof(distanceLengths));
+        codesReady = TRUE;
+    }
+
+    if (sourceSize < 2) return FALSE;
+    literalsAreCoded = source[0];
+    dictBits = source[1];
+    if (literalsAreCoded > 1 || dictBits < UNPACK_MIN_DICT_BITS ||
+        dictBits > UNPACK_MAX_DICT_BITS) return FALSE;
+    packedData = source + 2;
+    packedLeft = sourceSize - 2;
+    bitBuffer = bitsLeft = 0;
+    unpackFailed = FALSE;
+
+    for (;;) {
+        if (!UnpackGetBits(1)) {
+            /* Ein einzelnes Zeichen */
+            symbol = literalsAreCoded ? UnpackDecode(&literalCode)
+                                      : UnpackGetBits(8);
+            if (unpackFailed || written >= destSize) return FALSE;
+            dest[written++] = (byte) symbol;
+            continue;
+        }
+
+        /* Eine Wiederholung: wie lang ... */
+        symbol = UnpackDecode(&lengthCode);
+        copyLength = lengthBases[symbol] +
+                     UnpackGetBits(lengthExtraBits[symbol]);
+        if (unpackFailed) return FALSE;
+        if (copyLength == UNPACK_END_LENGTH) break;
+
+        /* ... und wie weit zurueck. Bei nur zwei Bytes lohnen sich grosse
+         * Entfernungen nicht, sie haben darum immer 2 untere Bits. */
+        extraBits = copyLength == 2 ? 2 : dictBits;
+        distance = UnpackDecode(&distanceCode) << extraBits;
+        distance += UnpackGetBits(extraBits) + 1;
+        if (unpackFailed || distance > written ||
+            copyLength > destSize - written) return FALSE;
+
+        /* Byte fuer Byte: Quelle und Ziel duerfen sich ueberlappen */
+        for (; copyLength; copyLength--, written++)
+            dest[written] = dest[written - distance];
+    }
+    return written == destSize;
+}
+
+#pragma code_seg()

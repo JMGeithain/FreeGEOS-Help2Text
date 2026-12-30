@@ -1,6 +1,6 @@
 /***********************************************************************
  *
- *  PROJEKT:       Help2Text 1.3 fuer FreeGEOS
+ *  PROJEKT:       Help2Text 1.3.1 fuer FreeGEOS
  *  MODUL:         Read - Hilfedatei lesen
  *  DATEI:         h2lesen.goh  (wird von help2t.goc eingebunden)
  *
@@ -77,7 +77,7 @@ typedef struct {
 #define HFM_FLAG_STUDIO         0x8000  /* Hilfe von Condo Studio: anderer
                                          * Aufbau, geht hier nicht */
 #define HELP_COMPRESS_NONE      0       /* Themen sind nicht gepackt */
-#define HELP_COMPRESS_PKZIP     2       /* mit der Bibliothek compress */
+#define HELP_COMPRESS_PKZIP     2       /* gepackt, siehe h2entp.goh */
 
 #define TOC_CONTEXT             "TOC"   /* Kontext des Inhaltsverzeichnisses */
 #define TOC_CONTEXT_LENGTH      3
@@ -499,11 +499,8 @@ ReadLoadTopic(VMFileHandle helpFile, DBGroupAndItem topicId, byte compressType,
     else {
         topicData = (byte *) MemLock(topicHandle);
         if (!compressType) memcpy(topicData, itemData, topicSize);
-        else if (CompressDecompress(CLF_SOURCE_IS_BUFFER | CLF_DEST_IS_BUFFER |
-                                    CLF_DECOMPRESS | CLF_MOSTLY_ASCII,
-                                    0, itemData + sizeof(word),
-                                    itemSize - sizeof(word),
-                                    0, topicData) != topicSize)
+        else if (!UnpackData(itemData + sizeof(word), itemSize - sizeof(word),
+                             topicData, topicSize))
             error = HE_DAMAGED;
         MemUnlock(topicHandle);
         if (error != HE_OK) MemFree(topicHandle);

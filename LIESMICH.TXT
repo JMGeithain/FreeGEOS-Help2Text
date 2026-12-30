@@ -1,4 +1,4 @@
-HELP2TEXT 1.3 FöR FREEGEOS
+HELP2TEXT 1.3.1 FöR FREEGEOS
 ==========================
 
 Macht aus einer fertigen PC/GEOS-Hilfedatei oder einem Buch fÅr den Book

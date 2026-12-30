@@ -1,6 +1,6 @@
 /***********************************************************************
  *
- *  PROJEKT:       Help2Text 1.3 fuer FreeGEOS
+ *  PROJEKT:       Help2Text 1.3.1 fuer FreeGEOS
  *  MODUL:         Hauptprogramm
  *  DATEI:         help2t.goc
  *  AUTOR:         Johannes Moeller, Syhra, 2026
@@ -17,6 +17,7 @@
  *      help2t.goc      diese Datei: Fenster, Texte, globale Variablen und
  *                      unten die Nachrichten (@method)
  *      h2lesen.goh     Modul Read: Hilfedatei oeffnen, pruefen, lesen
+ *      h2entp.goh      Modul Unpack: gepackte Themen entpacken
  *      h2schr.goh      Modul Transfer: Themen zu einem Text zusammensetzen
  *      h2geow.goh      Modul Write: Text an GeoWrite uebergeben
  *      h2icon.goh      Programmsymbol
@@ -66,7 +67,6 @@
 #include <chunkarr.h>
 #include <lmem.h>
 #include <file.h>
-#include <compress.h>
 #include <Ansi/string.h>
 
 /***********************************************************************
@@ -296,7 +296,7 @@ typedef struct {
 }
 
 @object GenGlyphClass H2TAboutNameGlyph = { GI_visMoniker = "Help2Text"; }
-@object GenGlyphClass H2TAboutVersionGlyph = { GI_visMoniker = "Version 1.3"; }
+@object GenGlyphClass H2TAboutVersionGlyph = { GI_visMoniker = "Version 1.3.1"; }
 @object GenGlyphClass H2TAboutLogoGlyph = { GI_visMoniker = list { @H2TAboutLogoMoniker }; }
 @object GenGlyphClass H2TAboutCopyrightGlyph = { GI_visMoniker = "2026 \251 by M\232llerjaner"; }
 @object GenGlyphClass H2TAboutAuthorGlyph = { GI_visMoniker = "Johannes M\232ller, Syhra"; }
@@ -434,7 +434,9 @@ static DiskHandle   destDisk;
 static Boolean      quitRefused;        /* Beenden schon einmal abgelehnt? */
 static HelpInfo     helpInfo;           /* Zahlen zur gewaehlten Hilfedatei */
 
-/* Reihenfolge wichtig: Transfer benutzt Read, Write benutzt Transfer */
+/* Reihenfolge wichtig: Read benutzt Unpack, Transfer benutzt Read, Write
+ * benutzt Transfer */
+@include "h2entp.goh"
 @include "h2lesen.goh"
 @include "h2schr.goh"
 @include "h2geow.goh"

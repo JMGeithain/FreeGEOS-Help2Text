@@ -61,6 +61,8 @@ Die neue Hilfedatei heißt wie das Dokument und ersetzt eine gleichnamige in
 - Liest auch Bücher für den Book Reader (Kennung `cntf`). Idee und Code dafür
   stammen von Nico (nschulux).
 - Die linke Liste zeigt nur Hilfen und Bücher, dazu Knöpfe für beide Ordner.
+- Entpackt die Themen selbst. Zuvor kam bei knappem Speicher manchmal die
+  falsche Meldung, die Datei sei beschädigt.
 - Zeichenformate, die eine Datei als gelöscht führt, aber noch benutzt, bleiben
   erhalten.
 
@@ -80,6 +82,7 @@ Die neue Hilfedatei heißt wie das Dokument und ersetzt eine gleichnamige in
 |---|---|---|
 | `help2t.goc` | Hauptprogramm, UI | Fenster, Texte, Nachrichten – hier anfangen |
 | `h2lesen.goh` | Read | Hilfedatei lesen; oben ist das Format beschrieben |
+| `h2entp.goh` | Unpack | gepackte Themen entpacken |
 | `h2schr.goh` | Transfer | Themen zu einem Text zusammensetzen (Transfer-Item) |
 | `h2geow.goh` | Write | Übergabe an GeoWrite über IACP |
 | `DocMsg/` | DocMsg | eine Nachricht in Assembler, die GOC nicht aufnehmen kann |

@@ -1,6 +1,6 @@
 ##############################################################################
 #
-#  PROJEKT:       Help2Text 1.3 fuer FreeGEOS
+#  PROJEKT:       Help2Text 1.3.1 fuer FreeGEOS
 #  DATEI:         help2t.gp
 #
 #  BESCHREIBUNG:  Geode-Parameter. Der Linker GLUE liest daraus, wie das
@@ -35,8 +35,6 @@ stack     4000
 library geos
 library ui
 library ansic
-# PKWARE-Bibliothek: Die Themen in Hilfedateien sind meist gepackt
-library compress
 
 # Ressourcen (Speicherbloecke) und ihre Eigenschaften
 resource AppResource  ui-object

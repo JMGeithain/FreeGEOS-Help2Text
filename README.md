@@ -1,7 +1,8 @@
 # Help2Text für FreeGEOS
 
-Macht aus einer fertigen PC/GEOS-Hilfedatei wieder ein GeoWrite-Dokument, das
-sich bearbeiten und erneut in eine Hilfedatei umwandeln lässt.
+Macht aus einer fertigen PC/GEOS-Hilfedatei oder einem Buch für den Book Reader
+wieder ein GeoWrite-Dokument, das sich bearbeiten, drucken und in eine
+Hilfedatei umwandeln lässt.
 
 ![Help2Text](bilder/programm.png)
 ![Ergebnis in GeoWrite](bilder/geowrite.png)
@@ -23,7 +24,8 @@ dem Fragezeichen in der Titelleiste.
 
 ## Bedienung
 
-1. Links die Hilfedatei anklicken (Vorgabe: `USERDATA\HELP`).
+1. Links die Hilfe oder das Buch anklicken. Die Knöpfe *Hilfen* und *Bücher*
+   springen nach `USERDATA\HELP` und `USERDATA\BOOKS`.
 2. Rechts den Ordner öffnen, in dem das Dokument landen soll (Vorgabe: `DOCUMENT`).
 3. *Umwandeln* drücken. Ein Doppelklick auf die Hilfedatei macht dasselbe.
 
@@ -49,10 +51,18 @@ Die neue Hilfedatei heißt wie das Dokument und ersetzt eine gleichnamige in
 - Kontexte ohne eigene Seite, die auch kein Verweis benutzt, gehen verloren.
 - Druckformate (Stylesheets) stehen nicht in Hilfedateien; die Formatierung
   selbst bleibt erhalten.
-- Bücher für den Book Reader (Condo Studio) werden nicht unterstützt.
-
+- Aus dem Dokument eines Buchs macht GeoWrite eine Hilfe, kein Buch.
+- Hilfen von Condo Studio werden nicht unterstützt.
 - Zeigen mehrere Namen auf dasselbe Thema, bleibt beim erneuten Erzeugen nur
   der erste erhalten; Verweise über die anderen gehen dann ins Leere.
+
+## Neu in 1.3
+
+- Liest auch Bücher für den Book Reader (Kennung `cntf`). Idee und Code dafür
+  stammen von Nico (nschulux).
+- Die linke Liste zeigt nur Hilfen und Bücher, dazu Knöpfe für beide Ordner.
+- Zeichenformate, die eine Datei als gelöscht führt, aber noch benutzt, bleiben
+  erhalten.
 
 ## Neu in 1.2
 

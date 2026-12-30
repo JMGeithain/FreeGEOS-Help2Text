@@ -1,6 +1,6 @@
 ##############################################################################
 #
-#  PROJEKT:   Help2Text 1.2 fuer FreeGEOS
+#  PROJEKT:   Help2Text 1.3 fuer FreeGEOS
 #  DATEI:     local.mk  -  Ergaenzung zum Makefile, das mkmf erzeugt
 #
 ##############################################################################

@@ -1,8 +1,9 @@
-HELP2TEXT 1.2 FšR FREEGEOS
+HELP2TEXT 1.3 FšR FREEGEOS
 ==========================
 
-Macht aus einer fertigen PC/GEOS-Hilfedatei wieder ein GeoWrite-Dokument,
-das sich bearbeiten und erneut in eine Hilfedatei umwandeln l„sst.
+Macht aus einer fertigen PC/GEOS-Hilfedatei oder einem Buch fr den Book
+Reader wieder ein GeoWrite-Dokument, das sich bearbeiten, drucken und in
+eine Hilfedatei umwandeln l„sst.
 
 INSTALLATION
   HELP2T.GEO in den Ordner WORLD kopieren und "Help2Text" ”ffnen.
@@ -11,7 +12,8 @@ INSTALLATION
   HELP2TEC.GEO ist die Fehlerprf-Version fr ein EC-System.
 
 BEDIENUNG
-  1. Links die Hilfedatei anklicken.
+  1. Links die Hilfe oder das Buch anklicken. Die Kn”pfe "Hilfen" und
+     "Bcher" springen in die passenden Ordner.
   2. Rechts den Ordner fr das Dokument ”ffnen.
   3. "Umwandeln" drcken. Das Dokument bleibt in GeoWrite offen.
 

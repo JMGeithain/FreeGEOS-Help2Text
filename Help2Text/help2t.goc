@@ -1,13 +1,14 @@
 /***********************************************************************
  *
- *  PROJEKT:       Help2Text 1.2 fuer FreeGEOS
+ *  PROJEKT:       Help2Text 1.3 fuer FreeGEOS
  *  MODUL:         Hauptprogramm
  *  DATEI:         help2t.goc
  *  AUTOR:         Johannes Moeller, Syhra, 2026
  *  LIZENZ:        SPDX-License-Identifier: Apache-2.0
  *
  *  BESCHREIBUNG:
- *  Macht aus einer fertigen PC/GEOS-Hilfedatei (USERDATA\HELP) wieder ein
+ *  Macht aus einer fertigen PC/GEOS-Hilfedatei (USERDATA\HELP) oder einem
+ *  Buchinhalt des Book Readers (USERDATA\BOOKS) wieder ein
  *  GeoWrite-Dokument, das man bearbeiten und mit dem Hilfe-Editor von
  *  GeoWrite erneut in eine Hilfedatei umwandeln kann. Text, Schriften,
  *  Absaetze, Bilder, Kontexte und Verweise bleiben erhalten.
@@ -101,6 +102,9 @@ typedef enum {
 /* Name unserer eigenen Hilfe in USERDATA\HELP */
 #define HELP_FILE_NAME          "Help2Text Hilfe"
 
+/* Ordner mit den Buechern des Book Readers, unterhalb von USERDATA */
+#define BOOK_FOLDER             "BOOKS"
+
 /* Laenge der Puffer fuer Statuszeile und Zahlen (mit 0 am Ende) */
 #define STATUS_BUFFER_SIZE      80
 #define NUMBER_BUFFER_SIZE      8
@@ -128,6 +132,8 @@ typedef struct {
     /* Aus der Oberflaeche */
     @message (GEN_FILE_SELECTOR_NOTIFICATION_MSG) MSG_H2T_SOURCE_SELECTED;
     @message void MSG_H2T_CONVERT();
+    @message void MSG_H2T_SHOW_HELP_FOLDER();
+    @message void MSG_H2T_SHOW_BOOK_FOLDER();
 
     /* Von GeoWrite: Text uebernommen, Dokument gespeichert */
     @message void MSG_H2T_IMPORT_DONE(ImpexTranslationParams *params = ss:bp);
@@ -145,9 +151,16 @@ typedef struct {
 @class H2TApplicationClass, GenApplicationClass;
 @endc;
 
+/* Linke Dateiliste. Eine Kennung allein koennte GenFileSelectorClass selbst
+ * filtern (ATTR_GEN_FILE_SELECTOR_TOKEN_MATCH). Fuer zwei Kennungen ist ein
+ * eigener Filter noetig, siehe SourceFilterRoutine. */
+@class H2TSourceSelectorClass, GenFileSelectorClass;
+@endc;
+
 /* neverSaved: Der Prozess-Zustand wird nicht in eine Datei gesichert */
 @classdecl H2TProcessClass, neverSaved;
 @classdecl H2TApplicationClass;
+@classdecl H2TSourceSelectorClass;
 
 /***********************************************************************
  *              Programm, Symbol, Texte
@@ -184,7 +197,7 @@ typedef struct {
 
 /* Statuszeile, hoechstens STATUS_BUFFER_SIZE - 1 Zeichen */
 @chunk char StatusChooseString[] =
-    "Bitte links eine Hilfedatei anklicken.";
+    "Bitte links eine Hilfe oder ein Buch anklicken.";
 @chunk char StatusTopicsString[] =
     " Themen, ";
 @chunk char StatusTopicString[] =
@@ -219,7 +232,7 @@ typedef struct {
 @chunk char ErrorOpenString[] =
     "Die Hilfedatei \343\001\322 l\212sst sich nicht \232ffnen.";
 @chunk char ErrorNoHelpString[] =
-    "\343\001\322 ist keine PC/GEOS-Hilfedatei und kein Seiteninhalt eines Book-Reader-Buchs.";
+    "\343\001\322 ist keine PC/GEOS-Hilfedatei und kein Buch.";
 @chunk char ErrorVersionString[] =
     "\343\001\322 hat ein Format, das Help2Text nicht kennt.";
 @chunk char ErrorEmptyString[] =
@@ -283,7 +296,7 @@ typedef struct {
 }
 
 @object GenGlyphClass H2TAboutNameGlyph = { GI_visMoniker = "Help2Text"; }
-@object GenGlyphClass H2TAboutVersionGlyph = { GI_visMoniker = "Version 1.2"; }
+@object GenGlyphClass H2TAboutVersionGlyph = { GI_visMoniker = "Version 1.3"; }
 @object GenGlyphClass H2TAboutLogoGlyph = { GI_visMoniker = list { @H2TAboutLogoMoniker }; }
 @object GenGlyphClass H2TAboutCopyrightGlyph = { GI_visMoniker = "2026 \251 by M\232llerjaner"; }
 @object GenGlyphClass H2TAboutAuthorGlyph = { GI_visMoniker = "Johannes M\232ller, Syhra"; }
@@ -307,21 +320,37 @@ typedef struct {
 }
 
 @object GenInteractionClass H2TSourceBox = {
-    GI_visMoniker = "Hilfedatei";
-    GI_comp = @H2TSourceSelector;
+    GI_visMoniker = "Hilfe oder Buch";
+    GI_comp = @H2TSourceSelector, @H2TFolderRow;
     HINT_DRAW_IN_BOX;
 }
-/* Zeigt alle Dateien: Der Selektor kann nur auf eine Kennung filtern,
- * Help2Text liest aber Hilfedateien (hlpf) und Seiteninhalte von
- * Book-Reader-Buechern (cntf). Was sich nicht lesen laesst, meldet
- * ReadHelpInfo beim Anklicken. */
-@object GenFileSelectorClass H2TSourceSelector = {
-    GFSI_fileCriteria = FSFC_DIRS | FSFC_GEOS_NON_EXECUTABLES;
+/* Zeigt nur Hilfedateien (hlpf) und Buchinhalte des Book Readers (cntf) */
+@object H2TSourceSelectorClass H2TSourceSelector = {
+    GFSI_fileCriteria = FSFC_DIRS | FSFC_GEOS_NON_EXECUTABLES |
+                        FSFC_FILE_FILTER | FSFC_FILTER_IS_C;
     GFSI_destination = process;
     GFSI_notificationMsg = MSG_H2T_SOURCE_SELECTED;
     ATTR_GEN_PATH_DATA = { SP_HELP_FILES, "" };
     HINT_FILE_SELECTOR_NUMBER_OF_FILES_TO_SHOW = 11;
     HINT_DEFAULT_FOCUS;
+}
+
+/* Springt in die Ordner, in denen Hilfen und Buecher liegen */
+@object GenInteractionClass H2TFolderRow = {
+    GI_comp = @H2TFolderGlyph, @H2THelpFolderTrigger, @H2TBookFolderTrigger;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+    HINT_CENTER_CHILDREN_VERTICALLY;
+}
+@object GenGlyphClass H2TFolderGlyph = { GI_visMoniker = "Ordner:"; }
+@object GenTriggerClass H2THelpFolderTrigger = {
+    GI_visMoniker = 'H', "Hilfen";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_H2T_SHOW_HELP_FOLDER;
+}
+@object GenTriggerClass H2TBookFolderTrigger = {
+    GI_visMoniker = 'B', "B\237cher";
+    GTI_destination = process;
+    GTI_actionMsg = MSG_H2T_SHOW_BOOK_FOLDER;
 }
 
 @object GenInteractionClass H2TDestBox = {
@@ -370,7 +399,7 @@ typedef struct {
 
 /* Statuszeile: Hinweise, Zahl der Themen und Bilder, Fortschritt */
 @object GenTextClass H2TStatusText = {
-    GTXI_text = "Bitte links eine Hilfedatei anklicken.";
+    GTXI_text = "Bitte links eine Hilfe oder ein Buch anklicken.";
     GI_attrs = @default | GA_READ_ONLY;
     GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT;
     HINT_EXPAND_WIDTH_TO_FIT_PARENT;
@@ -833,6 +862,122 @@ UIShowError(HelpError error, char *fileName)
 {
     WriteDisconnect();
     return @callsuper();
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_H2T_SHOW_HELP_FOLDER fuer H2TProcessClass
+ *
+ *  BESCHREIBUNG:  Zeigt links den Ordner mit den Hilfedateien (Knopf
+ *                 "Hilfen").
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ ***********************************************************************/
+@method H2TProcessClass, MSG_H2T_SHOW_HELP_FOLDER
+{
+    @call H2TSourceSelector::MSG_GEN_PATH_SET("", SP_HELP_FILES);
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_H2T_SHOW_BOOK_FOLDER fuer H2TProcessClass
+ *
+ *  BESCHREIBUNG:  Zeigt links den Ordner mit den Buechern (Knopf
+ *                 "Buecher").
+ *
+ *  PARAMETER:     keine
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      Gibt es den Ordner nicht, bleibt es bei USERDATA, von dort
+ *                 kommt man weiter.
+ *
+ ***********************************************************************/
+@method H2TProcessClass, MSG_H2T_SHOW_BOOK_FOLDER
+{
+    Boolean isMissing;
+
+    FilePushDir();
+    isMissing = FileSetCurrentPath(SP_USER_DATA, BOOK_FOLDER) == 0;
+    FilePopDir();
+    @call H2TSourceSelector::MSG_GEN_PATH_SET(isMissing ? "" : BOOK_FOLDER,
+                                              SP_USER_DATA);
+}
+
+/***********************************************************************
+ *              Filter der linken Dateiliste (H2TSourceSelectorClass)
+ ***********************************************************************/
+
+/* Diese Angaben zu jeder Datei braucht SourceFilterRoutine */
+static const FileExtAttrDesc sourceFilterAttrs[] = {
+    { FEA_FILE_ATTR,   0, sizeof(FileAttrs),  NULL },
+    { FEA_TOKEN,       0, sizeof(GeodeToken), NULL },
+    { FEA_END_OF_LIST, 0, 0,                  NULL }
+};
+
+/***********************************************************************
+ *
+ *  FUNKTION:      SourceFilterRoutine
+ *
+ *  BESCHREIBUNG:  Entscheidet, ob eine Datei in der linken Liste erscheint.
+ *                 Die Dateiliste ruft sie fuer jeden Eintrag auf.
+ *
+ *  PARAMETER:     selector     - die Dateiliste, nicht gebraucht
+ *                 callbackData - Angaben zur Datei, siehe sourceFilterAttrs
+ *                 frame        - Stackrahmen von FileEnum, nicht gebraucht
+ *
+ *  RUECKGABE:     TRUE = nicht zeigen, FALSE = zeigen
+ *
+ *  HINWEISE:      _pascal ist noetig, weil FileEnum die Parameter in dieser
+ *                 Reihenfolge uebergibt.
+ *
+ ***********************************************************************/
+static Boolean _pascal
+SourceFilterRoutine(optr selector, FileEnumCallbackData *callbackData,
+                    word frame)
+{
+    FileAttrs  *fileAttrs;
+    GeodeToken *fileToken;
+
+    (void) selector;
+    (void) frame;
+
+    /* Ordner immer zeigen, sonst kaeme man nirgends hin */
+    fileAttrs = (FileAttrs *) FileEnumLocateAttr(callbackData, FEA_FILE_ATTR,
+                                                 NULL);
+    if (*fileAttrs & FA_SUBDIR) return FALSE;
+
+    fileToken = (GeodeToken *) FileEnumLocateAttr(callbackData, FEA_TOKEN,
+                                                  NULL);
+    return memcmp(fileToken->GT_chars, HELP_TOKEN, TOKEN_CHARS_LENGTH) &&
+           memcmp(fileToken->GT_chars, CONTENT_TOKEN, TOKEN_CHARS_LENGTH);
+}
+
+/***********************************************************************
+ *
+ *  NACHRICHT:     MSG_GEN_FILE_SELECTOR_GET_FILTER_ROUTINE fuer
+ *                 H2TSourceSelectorClass
+ *
+ *  BESCHREIBUNG:  Nennt der Dateiliste unseren Filter. Sie fragt vor jedem
+ *                 Einlesen eines Ordners danach.
+ *
+ *  PARAMETER:     filter - bekommt den Filter und die Liste der Angaben, die
+ *                          er zu jeder Datei braucht
+ *  RUECKGABE:     nichts
+ *
+ *  HINWEISE:      Der Umweg ueber eine statische Variable ist noetig: Nur so
+ *                 entsteht ein virtueller Zeiger, mit dem die Dateiliste den
+ *                 Code-Block selbst locken kann (siehe SDK_C/FSFilter).
+ *
+ ***********************************************************************/
+@method H2TSourceSelectorClass, MSG_GEN_FILE_SELECTOR_GET_FILTER_ROUTINE
+{
+    static GenFileSelectorFilterRoutine * const filterRoutine =
+        (GenFileSelectorFilterRoutine *) &SourceFilterRoutine;
+
+    filter->filterRoutine = filterRoutine;
+    filter->filterAttrs = sourceFilterAttrs;
 }
 
 /***********************************************************************

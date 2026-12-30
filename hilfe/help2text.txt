@@ -1,7 +1,8 @@
 # TOC | Help2Text – Hilfe
-Help2Text macht aus einer fertigen PC/GEOS-Hilfedatei wieder ein GeoWrite-Dokument. Das können Sie lesen, drucken, ändern und auf Wunsch erneut in eine Hilfedatei umwandeln.
+Help2Text macht aus einer fertigen PC/GEOS-Hilfedatei oder einem Buch für den Book Reader wieder ein GeoWrite-Dokument. Das können Sie lesen, drucken, ändern und auf Wunsch in eine Hilfedatei umwandeln.
 > Was bleibt erhalten? -> Inhalt
 > Eine Hilfedatei umwandeln -> Umwandeln
+> Ein Buch umwandeln -> Buch
 > A4 oder extralange Seiten? -> Seiten
 > Den Text bearbeiten -> Bearbeiten
 > Den Hilfe-Editor einschalten -> Hilfe-Editor
@@ -18,11 +19,10 @@ Jedes Thema steht auf einer eigenen Seite. Das Inhaltsverzeichnis (Kontext TOC) 
 **Nicht enthalten sind:**
 * Druckformate (Style Sheets). Sie stehen nicht in Hilfedateien. Die Formatierung selbst bleibt erhalten.
 * Kontexte, zu denen es keine Seite gibt und die auch kein Verweis benutzt.
-Bücher für den Book Reader kann Help2Text nicht umwandeln.
 Weiter: [Eine Hilfedatei umwandeln](Umwandeln)
 
 # Umwandeln | Eine Hilfedatei umwandeln
-1. Klicken Sie links die Hilfedatei an. Die Liste zeigt zuerst den Ordner HELP in USERDATA. Unter der Liste steht dann, wie viele Themen und Bilder die Datei enthält.
+1. Klicken Sie links die Hilfedatei an. Die Liste zeigt zuerst den Ordner HELP in USERDATA, dorthin zurück kommen Sie mit dem Knopf **Hilfen**. Unter dem Dokumentnamen steht dann, wie viele Themen und Bilder die Datei enthält.
 2. Öffnen Sie rechts den Ordner, in dem das Dokument gespeichert werden soll. Vorgabe ist DOCUMENT.
 3. Ändern Sie, wenn Sie möchten, den Namen des Dokuments und die Seitenlänge.
 4. Klicken Sie auf **Umwandeln**. Help2Text startet GeoWrite, falls es noch nicht läuft. GeoWrite übernimmt den Text und speichert das Dokument.
@@ -30,6 +30,15 @@ Ein Doppelklick auf die Hilfedatei wandelt sie sofort um.
 Das neue Dokument bleibt in GeoWrite geöffnet. Die Hilfedatei selbst wird nicht verändert.
 **Tipp:** Soll daraus wieder eine Hilfedatei werden, lassen Sie den vorgeschlagenen Namen stehen. GeoWrite benennt die Hilfedatei nach dem Dokument.
 Siehe auch: [A4 oder extralange Seiten?](Seiten), [Meldungen und ihre Ursachen](Meldungen)
+
+# Buch | Ein Buch umwandeln
+Auch Handbücher und andere Bücher für den Book Reader werden zu GeoWrite-Dokumenten.
+1. Klicken Sie auf den Knopf **Bücher**. Die Liste zeigt den Ordner BOOKS in USERDATA.
+2. Öffnen Sie den Ordner des Buchs, zum Beispiel MANUALS, und klicken Sie den gewünschten Teil an.
+3. Weiter geht es wie bei einer Hilfe: [Eine Hilfedatei umwandeln](Umwandeln)
+Ein Buch kann aus mehreren Dateien bestehen. Jede wird zu einem eigenen Dokument.
+**Tipp:** Wählen Sie bei **Seiten** die Einstellung **A4**, wenn Sie das Buch ausdrucken möchten.
+**Achtung:** Der Hilfe-Editor von GeoWrite macht aus dem Dokument eine Hilfedatei und kein Buch.
 
 # Seiten | A4 oder extralange Seiten?
 Beim Erzeugen einer Hilfedatei macht GeoWrite aus jeder Seite, die mit einem Kontext beginnt, ein Thema. Reicht ein Thema über mehrere Seiten, kommt nur die erste in die Hilfe. Darum gibt es extralange Seiten.
@@ -74,7 +83,7 @@ Das Dokument ist noch in GeoWrite geöffnet. Schließen Sie es dort oder wählen
 **„GeoWrite konnte ... nicht speichern“**
 Der Datenträger ist voll oder schreibgeschützt, oder GeoWrite wurde vorzeitig beendet. Ist der Text in GeoWrite zu sehen, speichern Sie ihn von Hand.
 **„... hat ein Format, das Help2Text nicht kennt“**
-Die Datei stammt vermutlich nicht vom Hilfe-Editor, sondern ist zum Beispiel ein Buch für den Book Reader.
+Die Datei stammt vermutlich nicht vom Hilfe-Editor, sondern zum Beispiel von Condo Studio.
 **„... ist beschädigt“**
 Der Aufbau der Datei stimmt nicht. Nehmen Sie eine andere Kopie der Hilfedatei.
 **„... ist aber nicht vollständig“**

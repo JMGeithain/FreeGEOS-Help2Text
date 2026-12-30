@@ -1,6 +1,6 @@
 COMMENT @%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-PROJEKT:        Help2Text 1.2 fuer FreeGEOS
+PROJEKT:        Help2Text 1.3 fuer FreeGEOS
 MODUL:          DocMsg - Ergaenzung zum Modul Write (h2geow.goh)
 DATEI:          docmsgManager.asm
 

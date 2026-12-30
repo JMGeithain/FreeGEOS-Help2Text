@@ -1,6 +1,6 @@
 ##############################################################################
 #
-#  PROJEKT:       Help2Text 1.2 fuer FreeGEOS
+#  PROJEKT:       Help2Text 1.3 fuer FreeGEOS
 #  DATEI:         help2t.gp
 #
 #  BESCHREIBUNG:  Geode-Parameter. Der Linker GLUE liest daraus, wie das
@@ -51,3 +51,4 @@ resource DocMsgCode   code read-only shared
 
 # Eigene Klassen von UI-Objekten muessen exportiert werden
 export H2TApplicationClass
+export H2TSourceSelectorClass

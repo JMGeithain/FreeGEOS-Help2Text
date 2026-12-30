@@ -65,8 +65,13 @@ typedef struct {
     byte            HFM_reserved[32];
 } HelpFileMap;
 
+/* Kennungen: Hilfe von GeoWrite sowie Seiteninhalt eines Book-Reader-Buchs.
+ * Der Seiteninhalt hat dasselbe Map-Item, nur mit 20 statt 32 Byte Reserve. */
+#define HELP_TOKEN              "hlpf"
+#define CONTENT_TOKEN           "cntf"
+
 #define HELP_PROTOCOL_MAJOR     2       /* die einzige bekannte Fassung */
-#define HFM_FLAG_STUDIO         0x8000  /* Buch von Condo Studio: anderer
+#define HFM_FLAG_STUDIO         0x8000  /* Hilfe von Condo Studio: anderer
                                          * Aufbau, geht hier nicht */
 #define HELP_COMPRESS_NONE      0       /* Themen sind nicht gepackt */
 #define HELP_COMPRESS_PKZIP     2       /* mit der Bibliothek compress */
@@ -136,6 +141,8 @@ ReadOpenHelpFile(char *fileName, VMFileHandle *helpFilePtr, HelpFileMap *map)
     HelpFileMap    *mapPtr;
     DBGroupAndItem  mapItem;
     HelpError       error = HE_OK;
+    Boolean         isContent;
+    word            commonSize;
 
     FilePushDir();
     FileSetCurrentPath(sourceDisk, sourcePath);
@@ -145,21 +152,30 @@ ReadOpenHelpFile(char *fileName, VMFileHandle *helpFilePtr, HelpFileMap *map)
     if (!helpFile) return HE_OPEN;
 
     /* Erst die Kennung pruefen: Bei fremden VM-Dateien hat das Map-Item
-     * einen ganz anderen Inhalt. */
+     * einen ganz anderen Inhalt. Die Seiteninhalte eines Book-Reader-Buchs
+     * (Kennung cntf) haben denselben Aufbau wie eine Hilfe. */
+    isContent = FALSE;
     if (FileGetHandleExtAttributes(helpFile, FEA_TOKEN, &fileToken,
                                    sizeof(fileToken)) ||
-        memcmp(fileToken.GT_chars, "hlpf", TOKEN_CHARS_LENGTH))
+        (memcmp(fileToken.GT_chars, HELP_TOKEN, TOKEN_CHARS_LENGTH) &&
+         memcmp(fileToken.GT_chars, CONTENT_TOKEN, TOKEN_CHARS_LENGTH)))
         error = HE_NOHELP;
     else if ((mapItem = DBGetMap(helpFile)) == 0)
         error = HE_DAMAGED;
     else {
-        /* Das Map-Item kopieren, damit es nicht gelockt bleiben muss */
+        isContent = !memcmp(fileToken.GT_chars, CONTENT_TOKEN,
+                            TOKEN_CHARS_LENGTH);
+
+        /* Das Map-Item kopieren, damit es nicht gelockt bleiben muss.
+         * Der gemeinsame Teil ist bei Hilfe und Seiteninhalt gleich lang. */
+        commonSize = offsetof(HelpFileMap, HFM_reserved);
         mapPtr = (HelpFileMap *) DBLockUngrouped(helpFile, mapItem);
-        *map = *mapPtr;
+        memcpy(map, mapPtr, commonSize);
+        memset((byte *) map + commonSize, 0, sizeof(HelpFileMap) - commonSize);
         DBUnlock(mapPtr);
 
         if (map->HFM_protocolMajor != HELP_PROTOCOL_MAJOR ||
-            (map->HFM_flags & HFM_FLAG_STUDIO) ||
+            (!isContent && (map->HFM_flags & HFM_FLAG_STUDIO)) ||
             (map->HFM_compressType != HELP_COMPRESS_NONE &&
              map->HFM_compressType != HELP_COMPRESS_PKZIP))
             error = HE_VERSION;

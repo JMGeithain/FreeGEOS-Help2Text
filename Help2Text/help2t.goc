@@ -219,7 +219,7 @@ typedef struct {
 @chunk char ErrorOpenString[] =
     "Die Hilfedatei \343\001\322 l\212sst sich nicht \232ffnen.";
 @chunk char ErrorNoHelpString[] =
-    "\343\001\322 ist keine PC/GEOS-Hilfedatei.";
+    "\343\001\322 ist keine PC/GEOS-Hilfedatei und kein Seiteninhalt eines Book-Reader-Buchs.";
 @chunk char ErrorVersionString[] =
     "\343\001\322 hat ein Format, das Help2Text nicht kennt.";
 @chunk char ErrorEmptyString[] =
@@ -311,13 +311,15 @@ typedef struct {
     GI_comp = @H2TSourceSelector;
     HINT_DRAW_IN_BOX;
 }
-/* Zeigt nur Dateien mit der Kennung der Hilfedateien (hlpf) */
+/* Zeigt alle Dateien: Der Selektor kann nur auf eine Kennung filtern,
+ * Help2Text liest aber Hilfedateien (hlpf) und Seiteninhalte von
+ * Book-Reader-Buechern (cntf). Was sich nicht lesen laesst, meldet
+ * ReadHelpInfo beim Anklicken. */
 @object GenFileSelectorClass H2TSourceSelector = {
     GFSI_fileCriteria = FSFC_DIRS | FSFC_GEOS_NON_EXECUTABLES;
     GFSI_destination = process;
     GFSI_notificationMsg = MSG_H2T_SOURCE_SELECTED;
     ATTR_GEN_PATH_DATA = { SP_HELP_FILES, "" };
-    ATTR_GEN_FILE_SELECTOR_TOKEN_MATCH = { "hlpf", MANUFACTURER_ID_GEOWORKS };
     HINT_FILE_SELECTOR_NUMBER_OF_FILES_TO_SHOW = 11;
     HINT_DEFAULT_FOCUS;
 }
